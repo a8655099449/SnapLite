@@ -55,11 +55,8 @@ jobs:
       - name: Install frontend dependencies & run lint/tests
         shell: pwsh
         run: |
-          if (Test-Path "package-lock.json") {
-            npm ci
-          } else {
-            npm install --no-audit --no-fund
-          }
+          Remove-Item package-lock.json -ErrorAction SilentlyContinue
+          npm install --no-audit --no-fund
           node scripts/generate-tauri-icons.mjs
           npm run lint
           npm test
