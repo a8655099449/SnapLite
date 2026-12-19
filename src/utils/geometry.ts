@@ -1,0 +1,182 @@
+import type { CaptureRect, WindowRectInfo } from '../types/snaplite';
+
+export type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+
+export interface ViewportSize {
+  width: number;
+  height: number;
+}
+
+export interface ToolbarPosition {
+  left: number;
+  top: number;
+  placement: 'below' | 'above' | 'inside-bottom';
+}
+
+export function normalizeRect(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): CaptureRect {
+  const x = Math.min(x1, x2);
+  const y = Math.min(y1, y2);
+  const width = Math.abs(x2 - x1);
+  const height = Math.abs(y2 - y1);
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    width: Math.round(width),
+    height: Math.round(height),
+  };
+}
+
+export function clampRectToViewport(
+  rect: CaptureRect,
+  viewport: ViewportSize,
+  minSize = 8
+): CaptureRect {
+  const maxW = Math.max(minSize, Math.round(viewport.width));
+  const maxH = Math.max(minSize, Math.round(viewport.height));
+  const width = Math.max(minSize, Math.min(Math.round(rect.width), maxW));
+  const height = Math.max(minSize, Math.min(Math.round(rect.height), maxH));
+  const x = Math.max(0, Math.min(Math.round(rect.x), maxW - width));
+  const y = Math.max(0, Math.min(Math.round(rect.y), maxH - height));
+  return { x, y, width, height };
+}
+
+export function resizeRectByHandle(
+  initial: CaptureRect,
+  handle: ResizeHandle,
+  dx: number,
+  dy: number,
+  viewport: ViewportSize,
+  minSize = 12
+): CaptureRect {
+  let left = initial.x;
+  let top = initial.y;
+  let right = initial.x + initial.width;
+  let bottom = initial.y + initial.height;
+
+  if (handle.includes('w')) left += dx;
+  if (handle.includes('e')) right += dx;
+  if (handle.includes('n')) top += dy;
+  if (handle.includes('s')) bottom += dy;
+
+  const normalized = normalizeRect(left, top, right, bottom);
+  return clampRectToViewport(
+    {
+      x: normalized.x,
+      y: normalized.y,
+      width: Math.max(minSize, normalized.width),
+      height: Math.max(minSize, normalized.height),
+    },
+    viewport,
+    minSize
+  );
+}
+
+export function nudgeRect(
+  rect: CaptureRect,
+  dx: number,
+  dy: number,
+  viewport: ViewportSize,
+  resizeMode = false
+): CaptureRect {
+  if (resizeMode) {
+    return clampRectToViewport(
+      {
+        ...rect,
+        width: rect.width + dx,
+        height: rect.height + dy,
+      },
+      viewport,
+      8
+    );
+  }
+  return clampRectToViewport(
+    {
+      ...rect,
+      x: rect.x + dx,
+      y: rect.y + dy,
+    },
+    viewport,
+    8
+  );
+}
+
+export function findTopmostWindowAtPoint(
+  px: number,
+  py: number,
+  windows: WindowRectInfo[]
+): WindowRectInfo | null {
+  const sorted = [...windows].sort((a, b) => a.zOrder - b.zOrder);
+  for (const win of sorted) {
+    const { x, y, width, height } = win.rect;
+    if (px >= x && px <= x + width && py >= y && py <= y + height) {
+      return win;
+    }
+  }
+  return null;
+}
+
+/**
+ * 智能浮动工具栏边缘避让计算：
+ * 默认紧贴选区右下外侧；若底部空间不足则翻到选区右上外侧；
+ * 若上下均无空间（如全屏选区），则收敛到选区内部右下角，且严格保证左右不越界。
+ */
+export function computeFloatingToolbarPosition(
+  selection: CaptureRect,
+  toolbarSize: { width: number; height: number },
+  viewport: ViewportSize,
+  gap = 10,
+  edgePadding = 12
+): ToolbarPosition {
+  const maxLeft = Math.max(edgePadding, viewport.width - toolbarSize.width - edgePadding);
+  // 默认右对齐选区右边缘
+  const preferredLeft = selection.x + selection.width - toolbarSize.width;
+  const left = Math.round(Math.max(edgePadding, Math.min(preferredLeft, maxLeft)));
+
+  const belowTop = selection.y + selection.height + gap;
+  if (belowTop + toolbarSize.height + edgePadding <= viewport.height) {
+    return { left, top: Math.round(belowTop), placement: 'below' };
+  }
+
+  const aboveTop = selection.y - toolbarSize.height - gap;
+  if (aboveTop >= edgePadding) {
+    return { left, top: Math.round(aboveTop), placement: 'above' };
+  }
+
+  const insideTop = Math.max(
+    edgePadding,
+    Math.min(
+      selection.y + selection.height - toolbarSize.height - gap,
+      viewport.height - toolbarSize.height - edgePadding
+    )
+  );
+  return { left, top: Math.round(insideTop), placement: 'inside-bottom' };
+}
+
+/**
+ * 放大镜浮窗边缘避让计算（避免鼠标靠近右/下边缘时被裁切）
+ */
+export function computeMagnifierPosition(
+  cursorX: number,
+  cursorY: number,
+  boxSize: { width: number; height: number },
+  viewport: ViewportSize,
+  offset = 22
+): { left: number; top: number } {
+  let left = cursorX + offset;
+  let top = cursorY + offset;
+  if (left + boxSize.width + 10 > viewport.width) {
+    left = cursorX - boxSize.width - offset;
+  }
+  if (top + boxSize.height + 10 > viewport.height) {
+    top = cursorY - boxSize.height - offset;
+  }
+  return {
+    left: Math.max(8, Math.round(left)),
+    top: Math.max(8, Math.round(top)),
+  };
+}

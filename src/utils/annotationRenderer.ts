@@ -1,0 +1,189 @@
+import type { AnnotationItem, CaptureRect } from '../types/snaplite';
+import { isLightColor, hexToRgb } from './color';
+
+/**
+ * 将标注项列表渲染到选区 Canvas 上（坐标均为相对于选区左上角的 CSS 像素坐标）
+ */
+export function renderAnnotationsToContext(
+  ctx: CanvasRenderingContext2D,
+  items: AnnotationItem[],
+  sourceCanvas: HTMLCanvasElement | null,
+  selection: CaptureRect,
+  dpr: number
+): void {
+  for (const item of items) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    const x1 = item.start.x;
+    const y1 = item.start.y;
+    const x2 = item.end.x;
+    const y2 = item.end.y;
+
+    if (item.tool === 'rect') {
+      const rx = Math.min(x1, x2);
+      const ry = Math.min(y1, y2);
+      const rw = Math.abs(x2 - x1);
+      const rh = Math.abs(y2 - y1);
+      ctx.strokeStyle = item.color;
+      ctx.lineWidth = item.strokeWidth;
+      ctx.strokeRect(rx, ry, rw, rh);
+    } else if (item.tool === 'ellipse') {
+      const cx = (x1 + x2) / 2;
+      const cy = (y1 + y2) / 2;
+      const rx = Math.max(1, Math.abs(x2 - x1) / 2);
+      const ry = Math.max(1, Math.abs(y2 - y1) / 2);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.strokeStyle = item.color;
+      ctx.lineWidth = item.strokeWidth;
+      ctx.stroke();
+    } else if (item.tool === 'arrow') {
+      const angle = Math.atan2(y2 - y1, x2 - x1);
+      const headLen = Math.max(12, item.strokeWidth * 3.6);
+      ctx.strokeStyle = item.color;
+      ctx.fillStyle = item.color;
+      ctx.lineWidth = item.strokeWidth;
+
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2 - headLen * 0.55 * Math.cos(angle), y2 - headLen * 0.55 * Math.sin(angle));
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(x2, y2);
+      ctx.lineTo(
+        x2 - headLen * Math.cos(angle - Math.PI / 6.5),
+        y2 - headLen * Math.sin(angle - Math.PI / 6.5)
+      );
+      ctx.lineTo(
+        x2 - headLen * 0.72 * Math.cos(angle),
+        y2 - headLen * 0.72 * Math.sin(angle)
+      );
+      ctx.lineTo(
+        x2 - headLen * Math.cos(angle + Math.PI / 6.5),
+        y2 - headLen * Math.sin(angle + Math.PI / 6.5)
+      );
+      ctx.closePath();
+      ctx.fill();
+    } else if (item.tool === 'pen' || item.tool === 'highlighter') {
+      const pts = item.points && item.points.length > 0 ? item.points : [item.start, item.end];
+      ctx.strokeStyle = item.color;
+      ctx.lineWidth = item.tool === 'highlighter' ? item.strokeWidth * 4.2 : item.strokeWidth;
+      if (item.tool === 'highlighter') {
+        ctx.globalAlpha = 0.36;
+      }
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i += 1) {
+        ctx.lineTo(pts[i].x, pts[i].y);
+      }
+      if (pts.length === 1) {
+        ctx.lineTo(pts[0].x + 0.5, pts[0].y + 0.5);
+      }
+      ctx.stroke();
+    } else if (item.tool === 'mosaic') {
+      const rx = Math.max(0, Math.min(x1, x2));
+      const ry = Math.max(0, Math.min(y1, y2));
+      const rw = Math.min(selection.width - rx, Math.abs(x2 - x1));
+      const rh = Math.min(selection.height - ry, Math.abs(y2 - y1));
+      if (rw > 2 && rh > 2 && sourceCanvas) {
+        const blockSize = Math.max(8, item.strokeWidth * 2.5);
+        const sCtx = sourceCanvas.getContext('2d');
+        for (let bx = rx; bx < rx + rw; bx += blockSize) {
+          for (let by = ry; by < ry + rh; by += blockSize) {
+            const bw = Math.min(blockSize, rx + rw - bx);
+            const bh = Math.min(blockSize, ry + rh - by);
+            const sampleX = Math.min(
+              sourceCanvas.width - 1,
+              Math.max(0, Math.round((selection.x + bx + bw / 2) * dpr))
+            );
+            const sampleY = Math.min(
+              sourceCanvas.height - 1,
+              Math.max(0, Math.round((selection.y + by + bh / 2) * dpr))
+            );
+            if (sCtx) {
+              const px = sCtx.getImageData(sampleX, sampleY, 1, 1).data;
+              ctx.fillStyle = `rgb(${px[0]}, ${px[1]}, ${px[2]})`;
+            } else {
+              ctx.fillStyle = '#64748b';
+            }
+            ctx.fillRect(bx, by, bw + 0.4, bh + 0.4);
+          }
+        }
+      }
+    } else if (item.tool === 'text' && item.text) {
+      const fontSize = Math.max(14, 12 + item.strokeWidth * 2.2);
+      ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif`;
+      ctx.textBaseline = 'top';
+      const lines = item.text.split('\n');
+      lines.forEach((line, idx) => {
+        const ly = y1 + idx * (fontSize * 1.3);
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.55)';
+        ctx.strokeText(line, x1, ly);
+        ctx.fillStyle = item.color;
+        ctx.fillText(line, x1, ly);
+      });
+    } else if (item.tool === 'step') {
+      const num = item.stepNumber ?? 1;
+      const radius = Math.max(12, 10 + item.strokeWidth * 1.2);
+      ctx.beginPath();
+      ctx.arc(x1, y1, radius, 0, Math.PI * 2);
+      ctx.fillStyle = item.color;
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+
+      const rgb = hexToRgb(item.color) ?? { r: 239, g: 68, b: 68 };
+      ctx.fillStyle = isLightColor(rgb) ? '#0f172a' : '#ffffff';
+      ctx.font = `700 ${Math.round(radius * 1.05)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(num), x1, y1 + 0.5);
+    }
+
+    ctx.restore();
+  }
+}
+
+/**
+ * 合成最终裁剪底图 + 全部矢量标注，输出高清 DataURL
+ */
+export function composeAnnotatedSelection(
+  sourceCanvas: HTMLCanvasElement,
+  selection: CaptureRect,
+  annotations: AnnotationItem[],
+  format: 'png' | 'jpg' | 'webp' = 'png',
+  quality = 0.92
+): string {
+  const dpr = window.devicePixelRatio || 1;
+  const out = document.createElement('canvas');
+  out.width = Math.max(1, Math.round(selection.width * dpr));
+  out.height = Math.max(1, Math.round(selection.height * dpr));
+  const ctx = out.getContext('2d');
+  if (!ctx) return '';
+
+  ctx.drawImage(
+    sourceCanvas,
+    Math.round(selection.x * dpr),
+    Math.round(selection.y * dpr),
+    Math.round(selection.width * dpr),
+    Math.round(selection.height * dpr),
+    0,
+    0,
+    out.width,
+    out.height
+  );
+
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  renderAnnotationsToContext(ctx, annotations, sourceCanvas, selection, dpr);
+  ctx.restore();
+
+  const mime =
+    format === 'jpg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
+  return out.toDataURL(mime, quality);
+}

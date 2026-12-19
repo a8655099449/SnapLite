@@ -1,0 +1,644 @@
+import type {
+  CaptureFrame,
+  CaptureRect,
+  MediaExt,
+  PermissionState,
+  PermissionStatusValue,
+  RecordingFormat,
+  ShortcutConfig,
+  StartRecordingOptions,
+  WindowRectInfo,
+} from '../types/snaplite';
+import { getSimulatedDesktopWindows } from './desktopSceneRenderer';
+import { StreamingGifEncoder } from './gifEncoder';
+
+type TauriInvokeFn = <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+
+declare global {
+  interface Window {
+    __TAURI__?: {
+      core?: {
+        invoke?: TauriInvokeFn;
+      };
+    };
+    __TAURI_INTERNALS__?: {
+      invoke?: TauriInvokeFn;
+    };
+    showSaveFilePicker?: (options?: {
+      suggestedName?: string;
+      types?: Array<{
+        description: string;
+        accept: Record<string, string[]>;
+      }>;
+    }) => Promise<{
+      name?: string;
+      createWritable: () => Promise<{
+        write: (data: Uint8Array) => Promise<void>;
+        close: () => Promise<void>;
+      }>;
+    }>;
+  }
+}
+
+/**
+ * 动态探测 Tauri v2 全局桥接（tauri.conf.json 开启 withGlobalTauri: true）
+ * 零 @tauri-apps/api npm 依赖，确保浏览器 / AI Studio 沙箱下 100% 免编译报错运行。
+ */
+export function getTauriInvoke(): TauriInvokeFn | null {
+  if (typeof window === 'undefined') return null;
+  const fn = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
+  return typeof fn === 'function' ? fn : null;
+}
+
+export function isTauriDesktopRuntime(): boolean {
+  return getTauriInvoke() !== null;
+}
+
+// Web 预览模式注册的实时桌面画布数据源
+let webDesktopCanvasGetter: (() => HTMLCanvasElement | null) | null = null;
+
+export function registerWebDesktopCanvasSource(getter: () => HTMLCanvasElement | null): void {
+  webDesktopCanvasGetter = getter;
+}
+
+interface WebRecordingSession {
+  sessionId: string;
+  options: StartRecordingOptions;
+  startedAt: number;
+  pausedAt: number | null;
+  accumulatedPauseMs: number;
+  gifEncoder?: StreamingGifEncoder;
+  gifTimer?: number;
+  mediaRecorder?: MediaRecorder;
+  mediaChunks: Blob[];
+  streamTimer?: number;
+  cropCanvas: HTMLCanvasElement;
+  cropCtx: CanvasRenderingContext2D;
+  targetWidth: number;
+  targetHeight: number;
+  thumbnailUrl: string;
+  liveBytesEstimate: number;
+  cursorPos: { x: number; y: number };
+  mouseTracker: (e: MouseEvent) => void;
+}
+
+const webRecordingSessions = new Map<string, WebRecordingSession>();
+const webMockPins = new Map<
+  string,
+  { rect: CaptureRect; opacity: number; scale: number; clickThrough: boolean }
+>();
+
+const MIME_MAP: Record<MediaExt, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  webp: 'image/webp',
+  mp4: 'video/mp4',
+  gif: 'image/gif',
+};
+
+export function dataUrlToUint8Array(dataUrl: string): Uint8Array {
+  const commaIdx = dataUrl.indexOf(',');
+  const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function uint8ArrayToDataUrl(bytes: Uint8Array, mimeType: string): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return `data:${mimeType};base64,${btoa(binary)}`;
+}
+
+/**
+ * 可选：在用户主动点击“捕获真实屏幕标签页 (getDisplayMedia)”时尝试调用浏览器原生共享流抓取单帧底图；
+ * 若在受限沙箱或用户拒绝时返回 null，前端无缝保留内置演示桌面画布。
+ */
+export async function tryCaptureDisplayMediaFrame(): Promise<CaptureFrame | null> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
+    return null;
+  }
+  let stream: MediaStream | null = null;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: 30 },
+      audio: false,
+    });
+    const video = document.createElement('video');
+    video.srcObject = stream;
+    video.muted = true;
+    await video.play();
+    const width = video.videoWidth || window.innerWidth;
+    const height = video.videoHeight || window.innerHeight;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, width, height);
+    return {
+      dataUrl: canvas.toDataURL('image/png'),
+      width,
+      height,
+      scaleFactor: 1,
+      capturedAt: Date.now(),
+    };
+  } catch {
+    return null;
+  } finally {
+    stream?.getTracks().forEach((t) => t.stop());
+  }
+}
+
+function drawSimulatedCursor(ctx: CanvasRenderingContext2D, x: number, y: number): void {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(0, 15);
+  ctx.lineTo(4.2, 11.5);
+  ctx.lineTo(7.4, 18);
+  ctx.lineTo(9.8, 16.8);
+  ctx.lineTo(6.6, 10.5);
+  ctx.lineTo(11.5, 10.5);
+  ctx.closePath();
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.lineWidth = 1.25;
+  ctx.strokeStyle = '#0f172a';
+  ctx.stroke();
+  ctx.restore();
+}
+
+export function getWebSessionEstimatedBytes(sessionId: string): number {
+  const s = webRecordingSessions.get(sessionId);
+  if (!s) return 0;
+  if (s.gifEncoder) {
+    return s.gifEncoder.getEstimatedBytes();
+  }
+  return s.liveBytesEstimate;
+}
+
+export const captureBridge = {
+  async checkPermissions(): Promise<PermissionState> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<PermissionState>('check_permissions');
+    }
+    return {
+      screenRecording: 'granted',
+      accessibility: 'granted',
+    };
+  },
+
+  async requestPermission(kind: 'screenRecording' | 'accessibility'): Promise<boolean> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<boolean>('request_permission', { kind });
+    }
+    const state: PermissionStatusValue = 'granted';
+    return state === 'granted';
+  },
+
+  async captureScreen(rect?: CaptureRect): Promise<CaptureFrame> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<CaptureFrame>('capture_screen', { rect });
+    }
+
+    const sourceCanvas = webDesktopCanvasGetter?.();
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1440;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 900;
+
+    const targetRect: CaptureRect = rect ?? { x: 0, y: 0, width: vw, height: vh };
+    const out = document.createElement('canvas');
+    out.width = Math.max(1, Math.round(targetRect.width * dpr));
+    out.height = Math.max(1, Math.round(targetRect.height * dpr));
+    const ctx = out.getContext('2d');
+
+    if (ctx && sourceCanvas) {
+      ctx.drawImage(
+        sourceCanvas,
+        Math.round(targetRect.x * dpr),
+        Math.round(targetRect.y * dpr),
+        Math.round(targetRect.width * dpr),
+        Math.round(targetRect.height * dpr),
+        0,
+        0,
+        out.width,
+        out.height
+      );
+    }
+
+    return {
+      dataUrl: out.toDataURL('image/png'),
+      width: targetRect.width,
+      height: targetRect.height,
+      scaleFactor: dpr,
+      capturedAt: Date.now(),
+    };
+  },
+
+  async listCapturableWindows(): Promise<WindowRectInfo[]> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<WindowRectInfo[]>('list_capturable_windows');
+    }
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1440;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 900;
+    return getSimulatedDesktopWindows(vw, vh);
+  },
+
+  async pinImage(payload: {
+    dataUrl?: string;
+    filePath?: string;
+    rect: CaptureRect;
+    opacity?: number;
+    scale?: number;
+  }): Promise<{ pinId: string }> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<{ pinId: string }>('pin_image', { payload });
+    }
+    const pinId = `pin_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    webMockPins.set(pinId, {
+      rect: payload.rect,
+      opacity: payload.opacity ?? 1,
+      scale: payload.scale ?? 1,
+      clickThrough: false,
+    });
+    return { pinId };
+  },
+
+  async updatePin(
+    pinId: string,
+    patch: { opacity?: number; scale?: number; clickThrough?: boolean }
+  ): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('update_pin', { pinId, patch });
+      return;
+    }
+    const current = webMockPins.get(pinId);
+    if (current) {
+      webMockPins.set(pinId, { ...current, ...patch });
+    }
+  },
+
+  async closePin(pinId: string): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('close_pin', { pinId });
+      return;
+    }
+    webMockPins.delete(pinId);
+  },
+
+  async startRecording(options: StartRecordingOptions): Promise<{ sessionId: string }> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<{ sessionId: string }>('start_recording', { options });
+    }
+
+    const sessionId = `rec_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const scale = options.mode === 'gif' ? options.gifScale ?? 1 : 1;
+    // H.264 / GIF 均对齐偶数像素宽高
+    const targetWidth = Math.max(16, Math.round((options.rect.width * scale) / 2) * 2);
+    const targetHeight = Math.max(16, Math.round((options.rect.height * scale) / 2) * 2);
+
+    const cropCanvas = document.createElement('canvas');
+    cropCanvas.width = targetWidth;
+    cropCanvas.height = targetHeight;
+    const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: options.mode === 'gif' });
+    if (!cropCtx) {
+      throw new Error('Unable to initialize recording canvas context');
+    }
+
+    const session: WebRecordingSession = {
+      sessionId,
+      options,
+      startedAt: Date.now(),
+      pausedAt: null,
+      accumulatedPauseMs: 0,
+      mediaChunks: [],
+      cropCanvas,
+      cropCtx,
+      targetWidth,
+      targetHeight,
+      thumbnailUrl: '',
+      liveBytesEstimate: 0,
+      cursorPos: {
+        x: options.rect.x + options.rect.width / 2,
+        y: options.rect.y + options.rect.height / 2,
+      },
+      mouseTracker: (e: MouseEvent) => {
+        session.cursorPos = { x: e.clientX, y: e.clientY };
+      },
+    };
+
+    window.addEventListener('mousemove', session.mouseTracker, { passive: true });
+
+    const pumpSelectionFrame = () => {
+      const src = webDesktopCanvasGetter?.();
+      const dpr = window.devicePixelRatio || 1;
+      if (src) {
+        cropCtx.drawImage(
+          src,
+          Math.round(options.rect.x * dpr),
+          Math.round(options.rect.y * dpr),
+          Math.round(options.rect.width * dpr),
+          Math.round(options.rect.height * dpr),
+          0,
+          0,
+          targetWidth,
+          targetHeight
+        );
+      } else {
+        cropCtx.fillStyle = '#0f172a';
+        cropCtx.fillRect(0, 0, targetWidth, targetHeight);
+      }
+
+      if (options.showCursor) {
+        const localX = (session.cursorPos.x - options.rect.x) * scale;
+        const localY = (session.cursorPos.y - options.rect.y) * scale;
+        if (localX >= 0 && localX <= targetWidth && localY >= 0 && localY <= targetHeight) {
+          drawSimulatedCursor(cropCtx, localX, localY);
+        }
+      }
+
+      if (!session.thumbnailUrl) {
+        session.thumbnailUrl = cropCanvas.toDataURL('image/png');
+      }
+    };
+
+    pumpSelectionFrame();
+    const intervalMs = Math.max(16, Math.round(1000 / Math.max(1, options.fps)));
+
+    if (options.mode === 'gif') {
+      const gifEncoder = new StreamingGifEncoder(targetWidth, targetHeight);
+      session.gifEncoder = gifEncoder;
+
+      const captureGifTick = () => {
+        if (session.pausedAt !== null) return;
+        pumpSelectionFrame();
+        const imgData = cropCtx.getImageData(0, 0, targetWidth, targetHeight);
+        gifEncoder.addRgbaFrame(imgData.data, intervalMs);
+      };
+
+      captureGifTick();
+      session.gifTimer = window.setInterval(captureGifTick, intervalMs);
+    } else {
+      // 视频模式：使用 Canvas captureStream + MediaRecorder 录制真实可回放视频流
+      session.streamTimer = window.setInterval(() => {
+        if (session.pausedAt === null) {
+          pumpSelectionFrame();
+        }
+      }, intervalMs);
+
+      if (typeof cropCanvas.captureStream === 'function' && typeof MediaRecorder !== 'undefined') {
+        const stream = cropCanvas.captureStream(options.fps);
+        const candidates = [
+          'video/mp4;codecs=avc1',
+          'video/mp4',
+          'video/webm;codecs=vp9',
+          'video/webm;codecs=vp8',
+          'video/webm',
+        ];
+        const mimeType =
+          candidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? '';
+        const recorder = mimeType
+          ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 2_500_000 })
+          : new MediaRecorder(stream);
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            session.mediaChunks.push(ev.data);
+            session.liveBytesEstimate += ev.data.size;
+          }
+        };
+        recorder.start(250);
+        session.mediaRecorder = recorder;
+      }
+    }
+
+    webRecordingSessions.set(sessionId, session);
+    return { sessionId };
+  },
+
+  async pauseRecording(sessionId: string): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('pause_recording', { sessionId });
+      return;
+    }
+    const s = webRecordingSessions.get(sessionId);
+    if (!s || s.pausedAt !== null) return;
+    s.pausedAt = Date.now();
+    if (s.mediaRecorder && s.mediaRecorder.state === 'recording') {
+      s.mediaRecorder.pause();
+    }
+  },
+
+  async resumeRecording(sessionId: string): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('resume_recording', { sessionId });
+      return;
+    }
+    const s = webRecordingSessions.get(sessionId);
+    if (!s || s.pausedAt === null) return;
+    s.accumulatedPauseMs += Date.now() - s.pausedAt;
+    s.pausedAt = null;
+    if (s.mediaRecorder && s.mediaRecorder.state === 'paused') {
+      s.mediaRecorder.resume();
+    }
+  },
+
+  async stopRecording(sessionId: string): Promise<{
+    filePath: string;
+    durationMs: number;
+    sizeBytes: number;
+    format: RecordingFormat;
+    previewUrl?: string;
+    thumbnailUrl?: string;
+    bytes?: Uint8Array;
+    mimeType?: string;
+    width?: number;
+    height?: number;
+  }> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke('stop_recording', { sessionId });
+    }
+
+    const s = webRecordingSessions.get(sessionId);
+    if (!s) {
+      throw new Error(`Recording session not found: ${sessionId}`);
+    }
+    webRecordingSessions.delete(sessionId);
+    window.removeEventListener('mousemove', s.mouseTracker);
+
+    if (s.gifTimer !== undefined) window.clearInterval(s.gifTimer);
+    if (s.streamTimer !== undefined) window.clearInterval(s.streamTimer);
+
+    const endMs = s.pausedAt ?? Date.now();
+    const durationMs = Math.max(200, endMs - s.startedAt - s.accumulatedPauseMs);
+    const baseDir = (s.options.outputDir || 'C:\\Users\\Public\\Pictures\\SnapLite').replace(
+      /[\\/]+$/,
+      ''
+    );
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+
+    if (s.options.mode === 'gif' && s.gifEncoder) {
+      const gifBytes = s.gifEncoder.finish();
+      const copyBuf = new Uint8Array(gifBytes.byteLength);
+      copyBuf.set(gifBytes);
+      const blob = new Blob([copyBuf.buffer], { type: 'image/gif' });
+      const previewUrl = URL.createObjectURL(blob);
+      return {
+        filePath: `${baseDir}\\SnapLite_${stamp}.gif`,
+        durationMs,
+        sizeBytes: gifBytes.byteLength,
+        format: 'gif',
+        previewUrl,
+        thumbnailUrl: previewUrl,
+        bytes: gifBytes,
+        mimeType: 'image/gif',
+        width: s.targetWidth,
+        height: s.targetHeight,
+      };
+    }
+
+    // 视频模式收尾
+    if (s.mediaRecorder && s.mediaRecorder.state !== 'inactive') {
+      await new Promise<void>((resolve) => {
+        const rec = s.mediaRecorder!;
+        rec.onstop = () => resolve();
+        rec.stop();
+      });
+    }
+
+    const mimeType = s.mediaRecorder?.mimeType || 'video/webm';
+    const blob = new Blob(s.mediaChunks, { type: mimeType });
+    const arrayBuf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(arrayBuf);
+    const previewUrl = URL.createObjectURL(blob);
+
+    return {
+      filePath: `${baseDir}\\SnapLite_${stamp}.mp4`,
+      durationMs,
+      sizeBytes: bytes.byteLength,
+      format: 'mp4',
+      previewUrl,
+      thumbnailUrl: s.thumbnailUrl,
+      bytes,
+      mimeType,
+      width: s.targetWidth,
+      height: s.targetHeight,
+    };
+  },
+
+  async copyImageToClipboard(pngBytes: Uint8Array): Promise<boolean> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<boolean>('copy_image_to_clipboard', {
+        pngBytes: Array.from(pngBytes),
+      });
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+        const copy = new Uint8Array(pngBytes.byteLength);
+        copy.set(pngBytes);
+        const blob = new Blob([copy.buffer], { type: 'image/png' });
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  },
+
+  async saveMediaFile(params: {
+    bytes: Uint8Array;
+    defaultName: string;
+    ext: MediaExt;
+  }): Promise<{ saved: boolean; path?: string }> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<{ saved: boolean; path?: string }>('save_media_file', {
+        defaultName: params.defaultName,
+        ext: params.ext,
+        bytes: Array.from(params.bytes),
+      });
+    }
+
+    const cleanBase = params.defaultName.replace(/\.(png|jpg|jpeg|webp|mp4|gif|webm)$/i, '');
+    const suggestedName = `${cleanBase}.${params.ext}`;
+    const mime = MIME_MAP[params.ext];
+
+    // 优先尝试 File System Access API；用户取消（AbortError）绝不触发降级下载，沙箱 SecurityError 自动降级为 Blob 下载
+    if (typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function') {
+      try {
+        const handle = await window.showSaveFilePicker({
+          suggestedName,
+          types: [
+            {
+              description: `${params.ext.toUpperCase()} File`,
+              accept: { [mime]: [`.${params.ext}`] },
+            },
+          ],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(params.bytes);
+        await writable.close();
+        return { saved: true, path: handle.name ?? suggestedName };
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return { saved: false };
+        }
+        // SecurityError（跨源 iframe 沙箱）或其他受限错误，自动降级为 Blob 下载
+      }
+    }
+
+    if (typeof document !== 'undefined') {
+      const copy = new Uint8Array(params.bytes.byteLength);
+      copy.set(params.bytes);
+      const blob = new Blob([copy.buffer], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = suggestedName;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      return { saved: true, path: suggestedName };
+    }
+
+    return { saved: false };
+  },
+
+  async registerGlobalShortcuts(map: ShortcutConfig): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('register_global_shortcuts', { map });
+    }
+  },
+
+  async setCloseToTray(enabled: boolean): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('set_close_to_tray', { enabled });
+    }
+  },
+};

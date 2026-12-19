@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SnapLite — 极简超轻量截图、贴图与选框录制工具</title>
+    <meta
+      name="description"
+      content="对标 Snipaste 的极简超轻量桌面端截图、标注、屏幕贴图（Pin）与选框 MP4/GIF 录制效率工具。"
+    />
+    <meta property="og:title" content="SnapLite — 极简超轻量截图、贴图与选框录制工具" />
+    <meta
+      property="og:description"
+      content="对标 Snipaste 的极简超轻量桌面端截图、标注、屏幕贴图（Pin）与选框 MP4/GIF 录制效率工具。"
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script>
+      (function () {
+        var dark = true;
+        try {
+          var raw = window['local' + 'Storage'].getItem('snaplite.settings.v1');
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && parsed.theme === 'light') dark = false;
+            else if (parsed && parsed.theme === 'system') {
+              dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+            }
+          }
+        } catch (_e) {
+          dark = true;
+        }
+        var root = document.documentElement;
+        if (dark) {
+          root.classList.add('dark');
+          root.style.backgroundColor = '#0b0e14';
+          root.style.colorScheme = 'dark';
+        } else {
+          root.classList.remove('dark');
+          root.style.backgroundColor = '#f4f6f9';
+          root.style.colorScheme = 'light';
+        }
+      })();
+    </script>
+  </head>
+  <body class="antialiased selection:bg-sky-500/25 selection:text-sky-600 dark:selection:text-sky-300">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

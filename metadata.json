@@ -1,0 +1,6 @@
+{
+  "name": "SnapLite",
+  "description": "对标 Snipaste 的极简超轻量桌面端截图、标注、屏幕贴图（Pin）与选框 MP4/GIF 录制效率工具。",
+  "requestFramePermissions": ["display-capture", "clipboard-write"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

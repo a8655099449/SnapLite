@@ -1,0 +1,1085 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Camera,
+  Eye,
+  EyeOff,
+  Film,
+  Layers,
+  MonitorUp,
+  Moon,
+  Pin,
+  Settings,
+  Sun,
+  Video,
+} from 'lucide-react';
+import { CaptureOverlay } from './components/CaptureOverlay';
+import { PinLayer } from './components/PinLayer';
+import {
+  RecordingOverlay,
+  type RecordingLifecyclePhase,
+} from './components/RecordingOverlay';
+import { RecordingResultModal } from './components/RecordingResultModal';
+import { SettingsModal } from './components/SettingsModal';
+import {
+  loadPersistedHistory,
+  loadPersistedSettings,
+  savePersistedHistory,
+  savePersistedSettings,
+} from './constants/defaults';
+import { APP_NAME, APP_VERSION } from './constants/version';
+import type {
+  AppSettings,
+  CaptureRect,
+  HistoryEntry,
+  PinItem,
+  RecordingFormat,
+  RecordingResult,
+  SettingsTabId,
+  WindowRectInfo,
+} from './types/snaplite';
+import {
+  captureBridge,
+  dataUrlToUint8Array,
+  getWebSessionEstimatedBytes,
+  registerWebDesktopCanvasSource,
+  tryCaptureDisplayMediaFrame,
+} from './utils/captureBridge';
+import {
+  getSimulatedDesktopWindows,
+  renderSimulatedDesktopToCanvas,
+} from './utils/desktopSceneRenderer';
+import { formatFileNameFromTemplate } from './utils/naming';
+import { matchesShortcut } from './utils/shortcuts';
+import { scheduleStartupUpdateCheck } from './utils/updater';
+
+interface ActiveRecordingState {
+  mode: RecordingFormat;
+  rect: CaptureRect;
+  phase: RecordingLifecyclePhase;
+  countdownLeft: number;
+  sessionId: string | null;
+  elapsedMs: number;
+  estimatedBytes: number;
+  fps: number;
+  gifScale: 1 | 0.75 | 0.5;
+  showCursor: boolean;
+  recordAudio: boolean;
+}
+
+export default function App() {
+  const [settings, setSettings] = useState<AppSettings>(() => loadPersistedSettings());
+  const [history, setHistory] = useState<HistoryEntry[]>(() => loadPersistedHistory());
+  const [isDarkResolved, setIsDarkResolved] = useState<boolean>(true);
+
+  // 核心工作流状态
+  const [captureOverlayState, setCaptureOverlayState] = useState<{
+    open: boolean;
+    intent: 'capture' | 'record';
+  }>({ open: false, intent: 'capture' });
+
+  const [capturableWindows, setCapturableWindows] = useState<WindowRectInfo[]>(() =>
+    getSimulatedDesktopWindows(window.innerWidth, window.innerHeight)
+  );
+  const [customScreenFrame, setCustomScreenFrame] = useState<HTMLImageElement | null>(null);
+
+  const [pins, setPins] = useState<PinItem[]>([]);
+  const [pinsHidden, setPinsHidden] = useState(false);
+
+  const [recordingState, setRecordingState] = useState<ActiveRecordingState | null>(null);
+  const [recordingResult, setRecordingResult] = useState<RecordingResult | null>(null);
+
+  const [settingsModal, setSettingsModal] = useState<{
+    open: boolean;
+    tab: SettingsTabId;
+  }>({ open: false, tab: 'general' });
+
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const desktopCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const seqCounterRef = useRef<number>(1);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+    }, 2600);
+  }, []);
+
+  // 同步明暗主题到 <html> 并持久化设置
+  useEffect(() => {
+    savePersistedSettings(settings);
+
+    const resolveDark = () => {
+      if (settings.theme === 'dark') return true;
+      if (settings.theme === 'light') return false;
+      return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true;
+    };
+
+    const applyTheme = () => {
+      const dark = resolveDark();
+      setIsDarkResolved(dark);
+      const root = document.documentElement;
+      if (dark) {
+        root.classList.add('dark');
+        root.style.backgroundColor = '#0b0e14';
+        root.style.colorScheme = 'dark';
+      } else {
+        root.classList.remove('dark');
+        root.style.backgroundColor = '#f4f6f9';
+        root.style.colorScheme = 'light';
+      }
+    };
+
+    applyTheme();
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
+    mq?.addEventListener?.('change', applyTheme);
+    return () => mq?.removeEventListener?.('change', applyTheme);
+  }, [settings]);
+
+  // 持久化历史记录
+  useEffect(() => {
+    savePersistedHistory(history);
+  }, [history]);
+
+  // 注册 Web 模拟桌面 Canvas 数据源给 captureBridge
+  useEffect(() => {
+    registerWebDesktopCanvasSource(() => desktopCanvasRef.current);
+    void captureBridge.registerGlobalShortcuts(settings.shortcuts);
+    void captureBridge.setCloseToTray(settings.closeToTray);
+  }, [settings.shortcuts, settings.closeToTray]);
+
+  // 启动延迟 3s 单次更新检查（默认关闭，仅当用户开启时生效，且受 24h 冷却保护）
+  useEffect(() => {
+    return scheduleStartupUpdateCheck(
+      settings.autoCheckUpdates,
+      settings.githubRepo,
+      (res) => {
+        if (res.status === 'update-available') {
+          showToast(`发现新版本 v${res.latestVersion}，可在「关于与更新」中查看`);
+        }
+      }
+    );
+  }, [settings.autoCheckUpdates, settings.githubRepo, showToast]);
+
+  // 绘制高质量模拟桌面画布（10fps 轻量节流刷新，既保证 GIF/MP4 录制具备真实动态画面，又不占用多余 CPU）
+  useEffect(() => {
+    const drawFrame = () => {
+      const canvas = desktopCanvasRef.current;
+      if (!canvas) return;
+      const dpr = window.devicePixelRatio || 1;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const targetW = Math.round(vw * dpr);
+      const targetH = Math.round(vh * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      if (customScreenFrame) {
+        ctx.fillStyle = isDarkResolved ? '#0b101b' : '#e5ecf5';
+        ctx.fillRect(0, 0, vw, vh);
+        ctx.drawImage(customScreenFrame, 0, 0, vw, vh);
+      } else {
+        renderSimulatedDesktopToCanvas(ctx, {
+          width: vw,
+          height: vh,
+          dark: isDarkResolved,
+          tickMs: performance.now(),
+        });
+      }
+      ctx.restore();
+    };
+
+    drawFrame();
+    const timer = window.setInterval(drawFrame, 100);
+    const onResize = () => {
+      setCapturableWindows(getSimulatedDesktopWindows(window.innerWidth, window.innerHeight));
+      drawFrame();
+    };
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [isDarkResolved, customScreenFrame]);
+
+  const updateSettings = useCallback((patch: Partial<AppSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const appendHistory = useCallback((entry: HistoryEntry) => {
+    setHistory((prev) => [entry, ...prev].slice(0, 30));
+  }, []);
+
+  const openCaptureOverlay = useCallback(
+    async (intent: 'capture' | 'record' = 'capture') => {
+      if (recordingState) return;
+      const wins = customScreenFrame
+        ? []
+        : await captureBridge.listCapturableWindows();
+      setCapturableWindows(wins);
+      setSettingsModal((prev) => ({ ...prev, open: false }));
+      setCaptureOverlayState({ open: true, intent });
+    },
+    [recordingState, customScreenFrame]
+  );
+
+  // 创建屏幕贴图（Pin）
+  const createPinFromDataUrl = useCallback(
+    async (dataUrl: string, rect: CaptureRect, addToHistory = true) => {
+      const seq = seqCounterRef.current++;
+      const title = formatFileNameFromTemplate(settings.namingTemplate, {
+        type: 'Pin',
+        width: rect.width,
+        height: rect.height,
+        seq,
+      });
+      const { pinId } = await captureBridge.pinImage({
+        dataUrl,
+        rect,
+        opacity: 1,
+        scale: 1,
+      });
+
+      const newPin: PinItem = {
+        pinId,
+        dataUrl,
+        rect: {
+          x: Math.max(16, Math.min(rect.x + 12, window.innerWidth - rect.width - 16)),
+          y: Math.max(56, Math.min(rect.y + 12, window.innerHeight - rect.height - 16)),
+          width: rect.width,
+          height: rect.height,
+        },
+        naturalWidth: rect.width,
+        naturalHeight: rect.height,
+        scale: 1,
+        opacity: 1,
+        clickThrough: false,
+        createdAt: Date.now(),
+        title,
+      };
+
+      setPins((prev) => [...prev, newPin]);
+      setPinsHidden(false);
+      setCaptureOverlayState({ open: false, intent: 'capture' });
+
+      if (addToHistory) {
+        const bytes = dataUrlToUint8Array(dataUrl);
+        appendHistory({
+          id: `hist_${Date.now()}_${seq}`,
+          kind: 'screenshot',
+          title,
+          ext: 'png',
+          width: rect.width,
+          height: rect.height,
+          sizeBytes: bytes.byteLength,
+          createdAt: Date.now(),
+          thumbnailUrl: dataUrl,
+          previewUrl: dataUrl,
+        });
+      }
+      showToast('已贴到屏幕（滚轮缩放 · Ctrl+滚轮调透明度 · 右键菜单）');
+    },
+    [settings.namingTemplate, appendHistory, showToast]
+  );
+
+  // 复制截图并关闭选区
+  const handleCopyAndClose = useCallback(
+    async (dataUrl: string, rect: CaptureRect) => {
+      const bytes = dataUrlToUint8Array(dataUrl);
+      const copied = await captureBridge.copyImageToClipboard(bytes);
+      const seq = seqCounterRef.current++;
+      const title = formatFileNameFromTemplate(settings.namingTemplate, {
+        type: 'Capture',
+        width: rect.width,
+        height: rect.height,
+        seq,
+      });
+
+      appendHistory({
+        id: `hist_${Date.now()}_${seq}`,
+        kind: 'screenshot',
+        title,
+        ext: 'png',
+        width: rect.width,
+        height: rect.height,
+        sizeBytes: bytes.byteLength,
+        createdAt: Date.now(),
+        thumbnailUrl: dataUrl,
+        previewUrl: dataUrl,
+      });
+
+      setCaptureOverlayState({ open: false, intent: 'capture' });
+      showToast(
+        copied
+          ? `截图已复制到剪贴板 (${rect.width} × ${rect.height})`
+          : `截图已归档至历史记录 (${rect.width} × ${rect.height})`
+      );
+    },
+    [settings.namingTemplate, appendHistory, showToast]
+  );
+
+  // 保存截图文件
+  const handleSaveCaptureImage = useCallback(
+    async (dataUrl: string, rect: CaptureRect) => {
+      const bytes = dataUrlToUint8Array(dataUrl);
+      const seq = seqCounterRef.current++;
+      const defaultName = formatFileNameFromTemplate(settings.namingTemplate, {
+        type: 'Capture',
+        width: rect.width,
+        height: rect.height,
+        seq,
+      });
+
+      const res = await captureBridge.saveMediaFile({
+        bytes,
+        defaultName,
+        ext: settings.imageFormat,
+      });
+
+      if (res.saved) {
+        appendHistory({
+          id: `hist_${Date.now()}_${seq}`,
+          kind: 'screenshot',
+          title: defaultName,
+          ext: settings.imageFormat,
+          width: rect.width,
+          height: rect.height,
+          sizeBytes: bytes.byteLength,
+          createdAt: Date.now(),
+          thumbnailUrl: dataUrl,
+          previewUrl: dataUrl,
+          filePath: res.path,
+        });
+        setCaptureOverlayState({ open: false, intent: 'capture' });
+        showToast(`已保存图片 ${res.path ?? defaultName}`);
+      }
+    },
+    [settings.namingTemplate, settings.imageFormat, appendHistory, showToast]
+  );
+
+  // 进入选框录制准备态（支持在悬浮胶囊调整 GIF 帧率/缩放或直接倒计时开录）
+  const handleEnterRegionRecording = useCallback(
+    (mode: RecordingFormat, rect: CaptureRect) => {
+      setCaptureOverlayState({ open: false, intent: 'capture' });
+      setRecordingState({
+        mode,
+        rect,
+        phase: 'ready',
+        countdownLeft: settings.countdownSeconds,
+        sessionId: null,
+        elapsedMs: 0,
+        estimatedBytes: 0,
+        fps: mode === 'gif' ? settings.gifDefaultFps : settings.mp4Fps,
+        gifScale: settings.gifDefaultScale,
+        showCursor: settings.recordShowCursor,
+        recordAudio: mode === 'mp4' ? settings.recordSystemAudio : false,
+      });
+    },
+    [settings]
+  );
+
+  const launchRecordingSession = useCallback(
+    async (stateSnapshot: ActiveRecordingState) => {
+      const { sessionId } = await captureBridge.startRecording({
+        mode: stateSnapshot.mode,
+        rect: stateSnapshot.rect,
+        fps: stateSnapshot.fps,
+        showCursor: stateSnapshot.showCursor,
+        recordAudio: stateSnapshot.mode === 'mp4' ? stateSnapshot.recordAudio : false,
+        outputDir: settings.defaultSaveDir,
+        gifScale: stateSnapshot.gifScale,
+      });
+      setRecordingState((prev) =>
+        prev
+          ? {
+              ...prev,
+              phase: 'recording',
+              sessionId,
+              elapsedMs: 0,
+              estimatedBytes: 0,
+            }
+          : null
+      );
+    },
+    [settings.defaultSaveDir]
+  );
+
+  const handleStartRecordingClick = useCallback(() => {
+    if (!recordingState) return;
+    if (settings.countdownSeconds > 0) {
+      setRecordingState((prev) =>
+        prev
+          ? { ...prev, phase: 'countdown', countdownLeft: settings.countdownSeconds }
+          : null
+      );
+    } else {
+      void launchRecordingSession(recordingState);
+    }
+  }, [recordingState, settings.countdownSeconds, launchRecordingSession]);
+
+  // 倒计时递减驱动
+  useEffect(() => {
+    if (!recordingState || recordingState.phase !== 'countdown') return;
+    if (recordingState.countdownLeft <= 0) {
+      void launchRecordingSession(recordingState);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setRecordingState((prev) =>
+        prev && prev.phase === 'countdown'
+          ? { ...prev, countdownLeft: prev.countdownLeft - 1 }
+          : prev
+      );
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [recordingState, launchRecordingSession]);
+
+  // 录制中实时刷新计时器与流式体积预估
+  useEffect(() => {
+    if (!recordingState || recordingState.phase !== 'recording' || !recordingState.sessionId) {
+      return;
+    }
+    const sid = recordingState.sessionId;
+    const tick = window.setInterval(() => {
+      setRecordingState((prev) => {
+        if (!prev || prev.phase !== 'recording') return prev;
+        return {
+          ...prev,
+          elapsedMs: prev.elapsedMs + 250,
+          estimatedBytes: getWebSessionEstimatedBytes(sid),
+        };
+      });
+    }, 250);
+    return () => window.clearInterval(tick);
+  }, [recordingState?.phase, recordingState?.sessionId]);
+
+  const handlePauseRecording = useCallback(async () => {
+    if (!recordingState?.sessionId) return;
+    await captureBridge.pauseRecording(recordingState.sessionId);
+    setRecordingState((prev) => (prev ? { ...prev, phase: 'paused' } : null));
+  }, [recordingState]);
+
+  const handleResumeRecording = useCallback(async () => {
+    if (!recordingState?.sessionId) return;
+    await captureBridge.resumeRecording(recordingState.sessionId);
+    setRecordingState((prev) => (prev ? { ...prev, phase: 'recording' } : null));
+  }, [recordingState]);
+
+  const handleStopRecording = useCallback(async () => {
+    if (!recordingState?.sessionId) return;
+    const current = recordingState;
+    setRecordingState(null);
+    const summary = await captureBridge.stopRecording(current.sessionId!);
+    const width = summary.width ?? current.rect.width;
+    const height = summary.height ?? current.rect.height;
+    const seq = seqCounterRef.current++;
+    const title = formatFileNameFromTemplate(settings.namingTemplate, {
+      type: summary.format === 'gif' ? 'GIF' : 'MP4',
+      width,
+      height,
+      seq,
+    });
+
+    const fullResult: RecordingResult = {
+      sessionId: current.sessionId!,
+      filePath: summary.filePath,
+      durationMs: summary.durationMs,
+      sizeBytes: summary.sizeBytes,
+      format: summary.format,
+      width,
+      height,
+      previewUrl: summary.previewUrl,
+      thumbnailUrl: summary.thumbnailUrl,
+      bytes: summary.bytes,
+      mimeType: summary.mimeType,
+    };
+
+    setRecordingResult(fullResult);
+    appendHistory({
+      id: `hist_${Date.now()}_${seq}`,
+      kind: summary.format,
+      title,
+      ext: summary.format,
+      width,
+      height,
+      sizeBytes: summary.sizeBytes,
+      durationMs: summary.durationMs,
+      createdAt: Date.now(),
+      thumbnailUrl: summary.thumbnailUrl ?? '',
+      previewUrl: summary.previewUrl ?? '',
+      filePath: summary.filePath,
+    });
+  }, [recordingState, settings.namingTemplate, appendHistory]);
+
+  const handleDiscardRecording = useCallback(async () => {
+    if (recordingState?.sessionId) {
+      try {
+        await captureBridge.stopRecording(recordingState.sessionId);
+      } catch {
+        // 忽略清理异常
+      }
+    }
+    setRecordingState(null);
+    showToast('已放弃本次选框录制');
+  }, [recordingState, showToast]);
+
+  // 全局键盘快捷键监听（模拟桌面端 F1 截图、F2 录制、F3 快速贴图、Shift+F3 显隐贴图）
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (inEditable || captureOverlayState.open) return;
+
+      if (matchesShortcut(e, settings.shortcuts.startCapture)) {
+        e.preventDefault();
+        void openCaptureOverlay('capture');
+        return;
+      }
+
+      if (matchesShortcut(e, settings.shortcuts.startRegionRecord)) {
+        e.preventDefault();
+        void openCaptureOverlay('record');
+        return;
+      }
+
+      if (matchesShortcut(e, settings.shortcuts.togglePinsVisibility)) {
+        e.preventDefault();
+        setPinsHidden((prev) => {
+          const next = !prev;
+          showToast(next ? '已临时隐藏全部屏幕贴图' : '已恢复显示屏幕贴图');
+          return next;
+        });
+        return;
+      }
+
+      if (matchesShortcut(e, settings.shortcuts.quickPinClipboard)) {
+        e.preventDefault();
+        const latestShot = history.find((h) => h.kind !== 'mp4' && h.previewUrl);
+        if (latestShot) {
+          void createPinFromDataUrl(
+            latestShot.previewUrl,
+            {
+              x: Math.round(window.innerWidth * 0.28),
+              y: Math.round(window.innerHeight * 0.22),
+              width: latestShot.width,
+              height: latestShot.height,
+            },
+            false
+          );
+        } else {
+          // 若尚无截图历史，直接截取当前代码编辑器演示窗贴图，让首次按 F3 也有即时反馈
+          const demoWin = capturableWindows[0];
+          if (demoWin) {
+            void captureBridge.captureScreen(demoWin.rect).then((frame) => {
+              void createPinFromDataUrl(frame.dataUrl, demoWin.rect, true);
+            });
+          }
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, [
+    captureOverlayState.open,
+    settings.shortcuts,
+    openCaptureOverlay,
+    history,
+    createPinFromDataUrl,
+    capturableWindows,
+    showToast,
+  ]);
+
+  const handleUseBrowserDisplayMedia = async () => {
+    const frame = await tryCaptureDisplayMediaFrame();
+    if (!frame) {
+      showToast('当前沙箱环境限制或已取消屏幕共享，继续使用高清模拟桌面源');
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      setCustomScreenFrame(img);
+      showToast('已载入真实屏幕捕获帧，现在可拖框截图或录制');
+    };
+    img.src = frame.dataUrl;
+  };
+
+  const clickThroughPinsCount = pins.filter((p) => p.clickThrough).length;
+
+  return (
+    <div className="relative h-screen w-screen overflow-hidden bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      {/* 1. 顶部极简三区导航栏（严格遵循单行 3-Zone Top Bar Contract） */}
+      <header className="relative z-20 flex h-12 items-center justify-between gap-8 border-b border-slate-200/90 bg-white/90 px-6 backdrop-blur-md dark:border-slate-800/90 dark:bg-slate-900/90">
+        {/* Zone 1: 单一品牌词标 */}
+        <a
+          href="#workspace"
+          onClick={(e) => {
+            e.preventDefault();
+            setSettingsModal((prev) => ({ ...prev, open: false }));
+          }}
+          className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 dark:text-white"
+        >
+          {APP_NAME}
+        </a>
+
+        {/* Zone 2: 4 个简洁单行文字导航链接 */}
+        <nav
+          aria-label="主工作区导航"
+          className="hidden md:flex items-center gap-6 text-xs font-medium text-slate-600 dark:text-slate-300"
+        >
+          <button
+            type="button"
+            onClick={() => void openCaptureOverlay('capture')}
+            className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 dark:hover:text-white"
+          >
+            选区截图
+          </button>
+          <button
+            type="button"
+            onClick={() => void openCaptureOverlay('record')}
+            className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 dark:hover:text-white"
+          >
+            选框录制
+          </button>
+          <button
+            type="button"
+            onClick={() => setSettingsModal({ open: true, tab: 'history' })}
+            className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 dark:hover:text-white"
+          >
+            历史记录
+          </button>
+          <button
+            type="button"
+            onClick={() => setSettingsModal({ open: true, tab: 'general' })}
+            className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 dark:hover:text-white"
+          >
+            设置中心
+          </button>
+        </nav>
+
+        {/* Zone 3: 单一主行动按钮 */}
+        <div className="flex items-center shrink-0">
+          <button
+            type="button"
+            onClick={() => void openCaptureOverlay('capture')}
+            className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-sky-500 whitespace-nowrap shrink-0"
+          >
+            开始截图 ({settings.shortcuts.startCapture})
+          </button>
+        </div>
+      </header>
+
+      {/* 2. 交互式桌面预览画布（模拟 Windows 桌面多窗口环境，支撑像素级取色、自动吸附、马赛克与流式录制） */}
+      <main id="workspace" className="relative h-[calc(100vh-3rem)] w-full">
+        <canvas
+          ref={desktopCanvasRef}
+          data-testid="simulated-desktop-canvas"
+          className="fixed inset-0 z-0 h-screen w-screen"
+        />
+
+        {/* 右下角常驻极简托盘启动台胶囊（录音/截图过程中自动隐藏，绝不遮挡画面） */}
+        {!captureOverlayState.open && !recordingState && (
+          <section
+            aria-label="桌面托盘快捷启动台"
+            data-testid="tray-launchpad-dock"
+            className="fixed bottom-5 right-5 z-20 flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-300/90 bg-white/92 p-1.5 text-xs text-slate-700 shadow-xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/92 dark:text-slate-200"
+          >
+            <button
+              type="button"
+              onClick={() => void openCaptureOverlay('capture')}
+              className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium whitespace-nowrap hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Camera className="h-3.5 w-3.5 text-sky-500" />
+              <span>截图 {settings.shortcuts.startCapture}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void openCaptureOverlay('record')}
+              className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium whitespace-nowrap hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Video className="h-3.5 w-3.5 text-emerald-500" />
+              <span>录 MP4 / GIF ({settings.shortcuts.startRegionRecord})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const demoWin = capturableWindows[0];
+                if (demoWin) {
+                  void captureBridge.captureScreen(demoWin.rect).then((frame) => {
+                    void createPinFromDataUrl(frame.dataUrl, demoWin.rect, true);
+                  });
+                }
+              }}
+              className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium whitespace-nowrap hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Pin className="h-3.5 w-3.5 text-amber-500" />
+              <span>一键贴图 ({settings.shortcuts.quickPinClipboard})</span>
+            </button>
+
+            {pins.length > 0 && (
+              <button
+                type="button"
+                aria-label={pinsHidden ? '恢复显示全部贴图' : '隐藏全部贴图'}
+                onClick={() => setPinsHidden((p) => !p)}
+                className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-mono text-[11px] tabular-nums whitespace-nowrap hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                {pinsHidden ? (
+                  <EyeOff className="h-3.5 w-3.5 text-slate-400" />
+                ) : (
+                  <Eye className="h-3.5 w-3.5 text-sky-500" />
+                )}
+                <span>贴图 ({pins.length})</span>
+              </button>
+            )}
+
+            {clickThroughPinsCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPins((prev) =>
+                    prev.map((p) => ({ ...p, clickThrough: false }))
+                  );
+                  pins.forEach((p) => {
+                    if (p.clickThrough) {
+                      void captureBridge.updatePin(p.pinId, { clickThrough: false });
+                    }
+                  });
+                  showToast('已解除全部贴图的鼠标穿透锁定');
+                }}
+                className="flex items-center gap-1 rounded-lg bg-amber-500/15 px-2.5 py-1.5 font-medium text-amber-700 whitespace-nowrap hover:bg-amber-500/25 dark:text-amber-300"
+              >
+                <Layers className="h-3.5 w-3.5" />
+                <span>解除穿透 ({clickThroughPinsCount})</span>
+              </button>
+            )}
+
+            <div className="mx-0.5 h-4 w-px bg-slate-200 dark:bg-slate-700" />
+
+            {customScreenFrame ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomScreenFrame(null);
+                  setCapturableWindows(
+                    getSimulatedDesktopWindows(window.innerWidth, window.innerHeight)
+                  );
+                  showToast('已切回内置多窗口模拟桌面场景');
+                }}
+                className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-sky-600 whitespace-nowrap hover:bg-slate-100 dark:text-sky-400 dark:hover:bg-slate-800"
+              >
+                <Film className="h-3.5 w-3.5" />
+                <span>恢复模拟桌面</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                title="调用浏览器 getDisplayMedia 捕获真实屏幕画面作为截图底图"
+                onClick={() => void handleUseBrowserDisplayMedia()}
+                className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-slate-600 whitespace-nowrap hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                <MonitorUp className="h-3.5 w-3.5" />
+                <span>捕获真实屏幕</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              aria-label={isDarkResolved ? '切换为浅色主题' : '切换为深色主题'}
+              title={isDarkResolved ? '切换浅色主题' : '切换深色主题'}
+              onClick={() =>
+                updateSettings({ theme: isDarkResolved ? 'light' : 'dark' })
+              }
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              {isDarkResolved ? (
+                <Sun className="h-3.5 w-3.5" />
+              ) : (
+                <Moon className="h-3.5 w-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              aria-label="打开偏好设置与历史中心"
+              title={`设置中心 (v${APP_VERSION})`}
+              onClick={() => setSettingsModal({ open: true, tab: 'general' })}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              <Settings className="h-3.5 w-3.5" />
+            </button>
+          </section>
+        )}
+      </main>
+
+      {/* 3. 置顶屏幕贴图层（Pin Windows） */}
+      <PinLayer
+        pins={pins}
+        pinsHidden={pinsHidden}
+        settings={settings}
+        onUpdatePin={(pinId, patch) => {
+          setPins((prev) =>
+            prev.map((p) => (p.pinId === pinId ? { ...p, ...patch } : p))
+          );
+          if (
+            patch.opacity !== undefined ||
+            patch.scale !== undefined ||
+            patch.clickThrough !== undefined
+          ) {
+            void captureBridge.updatePin(pinId, {
+              opacity: patch.opacity,
+              scale: patch.scale,
+              clickThrough: patch.clickThrough,
+            });
+          }
+        }}
+        onClosePin={(pinId) => {
+          setPins((prev) => prev.filter((p) => p.pinId !== pinId));
+          void captureBridge.closePin(pinId);
+        }}
+        onCloseAllPins={() => {
+          pins.forEach((p) => void captureBridge.closePin(p.pinId));
+          setPins([]);
+          showToast('已关闭全部屏幕贴图');
+        }}
+        onCopyPin={async (pin) => {
+          const bytes = dataUrlToUint8Array(pin.dataUrl);
+          const ok = await captureBridge.copyImageToClipboard(bytes);
+          showToast(ok ? '贴图已复制到剪贴板' : '已复制贴图引用');
+        }}
+        onSavePin={async (pin) => {
+          const bytes = dataUrlToUint8Array(pin.dataUrl);
+          const res = await captureBridge.saveMediaFile({
+            bytes,
+            defaultName: pin.title,
+            ext: settings.imageFormat,
+          });
+          if (res.saved) {
+            showToast(`贴图已另存为 ${res.path ?? pin.title}`);
+          }
+        }}
+      />
+
+      {/* 4. 选区截图、像素放大镜与矢量标注覆盖层 */}
+      {captureOverlayState.open && (
+        <CaptureOverlay
+          sourceCanvas={desktopCanvasRef.current}
+          capturableWindows={capturableWindows}
+          settings={settings}
+          initialIntent={captureOverlayState.intent}
+          onCancel={() => setCaptureOverlayState({ open: false, intent: 'capture' })}
+          onCopyAndClose={(url, rect) => void handleCopyAndClose(url, rect)}
+          onSaveImage={(url, rect) => void handleSaveCaptureImage(url, rect)}
+          onPinSelection={(url, rect) => void createPinFromDataUrl(url, rect, true)}
+          onStartRegionRecording={handleEnterRegionRecording}
+          onNotify={showToast}
+        />
+      )}
+
+      {/* 5. 选框录制（MP4 / GIF）点击穿透细边框 + 可拖动悬浮控制胶囊 */}
+      {recordingState && (
+        <RecordingOverlay
+          mode={recordingState.mode}
+          rect={recordingState.rect}
+          phase={recordingState.phase}
+          countdownLeft={recordingState.countdownLeft}
+          elapsedMs={recordingState.elapsedMs}
+          estimatedBytes={recordingState.estimatedBytes}
+          fps={recordingState.fps}
+          gifScale={recordingState.gifScale}
+          showCursor={recordingState.showCursor}
+          recordAudio={recordingState.recordAudio}
+          onChangeMode={(mode) =>
+            setRecordingState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    mode,
+                    fps: mode === 'gif' ? settings.gifDefaultFps : settings.mp4Fps,
+                  }
+                : null
+            )
+          }
+          onChangeFps={(fps) =>
+            setRecordingState((prev) => (prev ? { ...prev, fps } : null))
+          }
+          onChangeGifScale={(gifScale) =>
+            setRecordingState((prev) => (prev ? { ...prev, gifScale } : null))
+          }
+          onToggleCursor={() =>
+            setRecordingState((prev) =>
+              prev ? { ...prev, showCursor: !prev.showCursor } : null
+            )
+          }
+          onToggleAudio={() =>
+            setRecordingState((prev) =>
+              prev ? { ...prev, recordAudio: !prev.recordAudio } : null
+            )
+          }
+          onStartNow={handleStartRecordingClick}
+          onPause={() => void handlePauseRecording()}
+          onResume={() => void handleResumeRecording()}
+          onStop={() => void handleStopRecording()}
+          onDiscard={() => void handleDiscardRecording()}
+        />
+      )}
+
+      {/* 6. 录制完成轻量结果回放小窗 */}
+      {recordingResult && (
+        <RecordingResultModal
+          result={recordingResult}
+          onClose={() => setRecordingResult(null)}
+          onCopyPath={(filePath) => {
+            void navigator.clipboard?.writeText?.(filePath).catch(() => {});
+            showToast(`已复制文件路径：${filePath}`);
+          }}
+          onOpenFolder={(filePath) => {
+            const folder = filePath.replace(/[\\/][^\\/]+$/, '');
+            showToast(`桌面端将定位资源管理器至：${folder}`);
+          }}
+          onPinResult={(res) => {
+            if (res.previewUrl) {
+              void createPinFromDataUrl(
+                res.previewUrl,
+                {
+                  x: Math.round(window.innerWidth * 0.3),
+                  y: Math.round(window.innerHeight * 0.24),
+                  width: res.width,
+                  height: res.height,
+                },
+                false
+              );
+              setRecordingResult(null);
+            }
+          }}
+          onSaveAs={async (res) => {
+            if (!res.bytes) {
+              showToast(`文件已保存至 ${res.filePath}`);
+              return;
+            }
+            const ext = res.format === 'gif' ? 'gif' : 'mp4';
+            const saved = await captureBridge.saveMediaFile({
+              bytes: res.bytes,
+              defaultName: formatFileNameFromTemplate(settings.namingTemplate, {
+                type: res.format === 'gif' ? 'GIF' : 'MP4',
+                width: res.width,
+                height: res.height,
+              }),
+              ext,
+            });
+            if (saved.saved) {
+              showToast(`已导出 ${saved.path ?? `${res.format} 文件`}`);
+            }
+          }}
+          onDiscard={(res) => {
+            setHistory((prev) =>
+              prev.filter((h) => h.filePath !== res.filePath)
+            );
+            setRecordingResult(null);
+            showToast('已丢弃该条录制结果');
+          }}
+        />
+      )}
+
+      {/* 7. 主控设置与历史中心（关闭时模拟隐藏到系统托盘） */}
+      {settingsModal.open && (
+        <SettingsModal
+          activeTab={settingsModal.tab}
+          onSelectTab={(tab) => setSettingsModal({ open: true, tab })}
+          settings={settings}
+          onUpdateSettings={updateSettings}
+          history={history}
+          onRePinHistory={(entry) => {
+            if (!entry.previewUrl && !entry.thumbnailUrl) return;
+            void createPinFromDataUrl(
+              entry.previewUrl || entry.thumbnailUrl,
+              {
+                x: Math.round(window.innerWidth * 0.25),
+                y: Math.round(window.innerHeight * 0.2),
+                width: Math.min(entry.width, 680),
+                height: Math.min(entry.height, 480),
+              },
+              false
+            );
+            setSettingsModal((prev) => ({ ...prev, open: false }));
+          }}
+          onCopyHistory={async (entry) => {
+            const src = entry.previewUrl || entry.thumbnailUrl;
+            if (!src.startsWith('data:')) {
+              showToast('已复制该条目信息');
+              return;
+            }
+            const ok = await captureBridge.copyImageToClipboard(dataUrlToUint8Array(src));
+            showToast(ok ? '已从历史记录复制图像到剪贴板' : '浏览器剪贴板受限，可使用导出功能');
+          }}
+          onExportHistory={async (entry) => {
+            const src = entry.previewUrl || entry.thumbnailUrl;
+            if (!src) return;
+            let bytes: Uint8Array;
+            if (src.startsWith('data:')) {
+              bytes = dataUrlToUint8Array(src);
+            } else {
+              const resp = await fetch(src);
+              bytes = new Uint8Array(await resp.arrayBuffer());
+            }
+            const saved = await captureBridge.saveMediaFile({
+              bytes,
+              defaultName: entry.title,
+              ext: entry.ext,
+            });
+            if (saved.saved) {
+              showToast(`已导出 ${saved.path ?? entry.title}`);
+            }
+          }}
+          onDeleteHistoryItem={(id) =>
+            setHistory((prev) => prev.filter((item) => item.id !== id))
+          }
+          onClearHistory={() => {
+            setHistory([]);
+            showToast('已清空全部历史记录');
+          }}
+          onTriggerCaptureFromEmpty={() => void openCaptureOverlay('capture')}
+          onHideToTray={() => {
+            setSettingsModal((prev) => ({ ...prev, open: false }));
+            if (settings.closeToTray) {
+              showToast('设置窗口已最小化至托盘，随时按 F1 瞬时截图');
+            }
+          }}
+          onNotify={showToast}
+        />
+      )}
+
+      {/* 8. 轻量无干扰反馈通知 */}
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="snaplite-toast"
+          className="pointer-events-none fixed bottom-5 left-5 z-50 rounded-lg border border-slate-300/80 bg-white/95 px-3.5 py-2 text-xs font-medium text-slate-800 shadow-lg backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/95 dark:text-slate-100"
+        >
+          {toastMessage}
+        </div>
+      )}
+    </div>
+  );
+}
