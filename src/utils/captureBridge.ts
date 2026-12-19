@@ -685,6 +685,13 @@ export const captureBridge = {
     return { ok: true, errors: {} };
   },
 
+  async setShortcutRecording(paused: boolean): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('set_shortcut_recording', { paused });
+    }
+  },
+
   async getShortcutRegistrationStatus(): Promise<ShortcutRegistrationStatus> {
     const invoke = getTauriInvoke();
     if (invoke) {
@@ -724,6 +731,11 @@ export const captureBridge = {
       window.__TAURI__?.webviewWindow?.getCurrentWebviewWindow?.();
     if (win?.hide) {
       await win.hide();
+      return;
+    }
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('hide_main_window');
     }
   },
 
@@ -755,6 +767,13 @@ export const captureBridge = {
     } | null>('consume_prepared_overlay');
   },
 
+  async presentPreparedOverlay(): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('present_prepared_overlay');
+    }
+  },
+
   async hideCaptureOverlay(): Promise<void> {
     const invoke = getTauriInvoke();
     if (invoke) {
@@ -766,6 +785,21 @@ export const captureBridge = {
     const invoke = getTauriInvoke();
     if (invoke) {
       await invoke<void>('set_overlay_click_through', { ignore });
+    }
+  },
+
+  async setOverlayRecordingPillMode(params: {
+    active: boolean;
+    pillRect?: CaptureRect;
+    silentHidden?: boolean;
+  }): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('set_overlay_recording_pill_mode', {
+        active: params.active,
+        pillRect: params.pillRect ?? null,
+        silentHidden: Boolean(params.silentHidden),
+      });
     }
   },
 

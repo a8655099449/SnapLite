@@ -230,3 +230,65 @@ export function computeMagnifierPosition(
     top: Math.max(8, Math.round(top)),
   };
 }
+
+/**
+ * 贴图（Pin）四周 8 方向（四边 + 四角）等比拖拽缩放计算：
+ * 自动锚定拖拽对侧边/对角顶点不漂移，行为与原生 Win32 Layered 贴图窗完全一致。
+ */
+export function computePinResizeByHandle(params: {
+  startPos: { x: number; y: number };
+  startScale: number;
+  naturalSize: { width: number; height: number };
+  handle: ResizeHandle;
+  dx: number;
+  dy: number;
+  minScale?: number;
+  maxScale?: number;
+}): { scale: number; x: number; y: number; width: number; height: number } {
+  const minScale = params.minScale ?? 0.2;
+  const maxScale = params.maxScale ?? 4.0;
+  const origW = Math.max(1, params.naturalSize.width);
+  const origH = Math.max(1, params.naturalSize.height);
+  const startW = Math.max(36, Math.round(origW * params.startScale));
+  const startH = Math.max(28, Math.round(origH * params.startScale));
+  const { handle, dx, dy } = params;
+
+  let rawScale = params.startScale;
+  if (handle === 'e') {
+    rawScale = (startW + dx) / origW;
+  } else if (handle === 'w') {
+    rawScale = (startW - dx) / origW;
+  } else if (handle === 's') {
+    rawScale = (startH + dy) / origH;
+  } else if (handle === 'n') {
+    rawScale = (startH - dy) / origH;
+  } else if (handle === 'se') {
+    rawScale = ((startW + dx) / origW + (startH + dy) / origH) * 0.5;
+  } else if (handle === 'nw') {
+    rawScale = ((startW - dx) / origW + (startH - dy) / origH) * 0.5;
+  } else if (handle === 'ne') {
+    rawScale = ((startW + dx) / origW + (startH - dy) / origH) * 0.5;
+  } else if (handle === 'sw') {
+    rawScale = ((startW - dx) / origW + (startH + dy) / origH) * 0.5;
+  }
+
+  const scale = Number(Math.max(minScale, Math.min(maxScale, rawScale)).toFixed(3));
+  const width = Math.max(36, Math.round(origW * scale));
+  const height = Math.max(28, Math.round(origH * scale));
+
+  let x = params.startPos.x;
+  if (handle === 'w' || handle === 'nw' || handle === 'sw') {
+    x = params.startPos.x + (startW - width);
+  } else if (handle === 'n' || handle === 's') {
+    x = Math.round(params.startPos.x - (width - startW) / 2);
+  }
+
+  let y = params.startPos.y;
+  if (handle === 'n' || handle === 'nw' || handle === 'ne') {
+    y = params.startPos.y + (startH - height);
+  } else if (handle === 'w' || handle === 'e') {
+    y = Math.round(params.startPos.y - (height - startH) / 2);
+  }
+
+  return { scale, x, y, width, height };
+}

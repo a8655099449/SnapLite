@@ -7,14 +7,16 @@ use std::process::Command;
 use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Mutex,
+    mpsc, Mutex,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use platform::{
-    create_platform_backend, CaptureFrame, CaptureRect, PermissionState, PinCreated,
-    PinImagePayload, PinPatch, PlatformCaptureBackend, RecordingStarted, RecordingSummary,
-    StartRecordingOptions, WindowRectInfo,
+    create_platform_backend, CaptureFrame, CaptureRect, NativeShortcutAction,
+    NativeShortcutBindings, PermissionState, PinCreated, PinImagePayload, PinPatch,
+    PlatformCaptureBackend, RecordingStarted, RecordingSummary, StartRecordingOptions,
+    WindowRectInfo,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -56,14 +58,22 @@ pub struct AppNativeState {
     pub backend: Box<dyn PlatformCaptureBackend>,
     pub close_to_tray: AtomicBool,
     pub pins_visible: AtomicBool,
+    pub shortcut_recording_paused: AtomicBool,
+    pub recording_active: AtomicBool,
+    pub overlay_capturing: AtomicBool,
+    pub ignore_shortcuts_until_ms: AtomicU64,
+    pub overlay_present_seq: AtomicU64,
     pub last_tray_capture_ms: AtomicU64,
+    pub last_shortcut_dispatch: Mutex<(Option<NativeShortcutAction>, u64)>,
     pub active_shortcuts: Mutex<RegisteredShortcuts>,
+    pub applied_shortcut_cfg: Mutex<Option<ShortcutConfig>>,
     pub shortcut_status: Mutex<ShortcutRegistrationStatus>,
     pub prepared_overlay: Mutex<Option<PreparedOverlayPayload>>,
+    pub last_overlay_full_bounds: Mutex<Option<CaptureRect>>,
     pub autostart_menu_item: Mutex<Option<CheckMenuItem<Wry>>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShortcutConfig {
     pub start_capture: String,
@@ -274,43 +284,256 @@ fn trigger_toggle_pins_action(app: &AppHandle) {
     let _ = app.emit("snaplite://shortcut-action", "toggle-pins");
 }
 
-/// 预抓取干净桌面快照与可视窗口列表，随后瞬时 (< 50ms) 唤醒预热的 `capture-overlay` 全屏覆盖层窗口
-pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
-    if let Some(overlay) = app.get_webview_window("capture-overlay") {
-        let _ = overlay.hide();
+struct OverlayCaptureGuard<'a>(&'a AtomicBool);
+
+impl Drop for OverlayCaptureGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
+}
 
-    let state = app.state::<AppNativeState>();
-    let frame_res = state.backend.capture_screen(None);
-    let windows = state.backend.list_capturable_windows().unwrap_or_default();
+fn emit_stop_active_recording(app: &AppHandle) {
+    let _ = app.emit("snaplite://stop-recording", ());
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(overlay) = app_ui.get_webview_window("capture-overlay") {
+            let _ = overlay.emit("snaplite://stop-recording", ());
+            let _ = overlay.eval(
+                "window.dispatchEvent(new CustomEvent('snaplite:stop-recording'));",
+            );
+        }
+    });
+}
 
-    let mut target_bounds: Option<(i32, i32, u32, u32)> = None;
-
-    if let Ok(frame) = frame_res {
-        target_bounds = Some((frame.origin_x, frame.origin_y, frame.width, frame.height));
-        if let Ok(mut guard) = state.prepared_overlay.lock() {
-            *guard = Some(PreparedOverlayPayload {
-                frame,
-                windows,
-                intent: intent.to_string(),
-            });
-        };
-    }
+fn present_overlay_on_main_thread(app: &AppHandle) {
+    let ui_state = app.state::<AppNativeState>();
+    let bounds = ui_state
+        .last_overlay_full_bounds
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .unwrap_or(CaptureRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        });
 
     if let Some(overlay) = app.get_webview_window("capture-overlay") {
         let _ = overlay.set_ignore_cursor_events(false);
         let _ = overlay.set_always_on_top(true);
-        if let Some((ox, oy, ow, oh)) = target_bounds {
-            let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(ox, oy)));
-            let _ = overlay.set_size(Size::Physical(PhysicalSize::new(ow, oh)));
+        if bounds.width > 0 && bounds.height > 0 {
+            let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(
+                bounds.x, bounds.y,
+            )));
+            let _ = overlay.set_size(Size::Physical(PhysicalSize::new(
+                bounds.width,
+                bounds.height,
+            )));
         }
-        let _ = overlay.unminimize();
         let _ = overlay.show();
+
+        #[cfg(target_os = "windows")]
+        if let Ok(raw) = overlay.hwnd() {
+            ui_state
+                .backend
+                .activate_overlay_window(raw.0 as isize, bounds);
+        }
+
         let _ = overlay.set_focus();
-        let _ = overlay.emit("snaplite://overlay-activate", intent.to_string());
+    }
+}
+
+/// 统一分发全局快捷键动作（由主线程 `RegisterHotKey` 与 Win32 `WH_KEYBOARD_LL` 双引擎共享，带 250ms 同动作原子去重与录入冷却锁）
+pub fn dispatch_global_shortcut_action(app: &AppHandle, action: NativeShortcutAction) {
+    let state = app.state::<AppNativeState>();
+    if state.shortcut_recording_paused.load(Ordering::SeqCst) {
+        return;
     }
 
-    let _ = app.emit("snaplite://overlay-activate", intent.to_string());
+    let now = now_epoch_ms();
+    if now < state.ignore_shortcuts_until_ms.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let mut should_fire = true;
+    if let Ok(mut guard) = state.last_shortcut_dispatch.lock() {
+        if guard.0 == Some(action) && now.saturating_sub(guard.1) < 250 {
+            should_fire = false;
+        } else {
+            *guard = (Some(action), now);
+        }
+    };
+    if !should_fire {
+        return;
+    }
+
+    // 若当前正在进行静默选框录制（MP4/GIF）：按录制快捷键（默认 F2）立即停止并完成当前录制
+    if state.recording_active.load(Ordering::Acquire) {
+        match action {
+            NativeShortcutAction::StartRegionRecord => {
+                emit_stop_active_recording(app);
+                return;
+            }
+            NativeShortcutAction::StartCapture => {
+                // 录制进行中不弹出全屏截图遮罩，避免干扰正在录制的区域
+                return;
+            }
+            NativeShortcutAction::QuickPinClipboard => {
+                trigger_quick_pin_action(app);
+                return;
+            }
+            NativeShortcutAction::TogglePinsVisibility => {
+                trigger_toggle_pins_action(app);
+                return;
+            }
+        }
+    }
+
+    match action {
+        NativeShortcutAction::StartCapture => trigger_warm_capture_overlay(app, "capture"),
+        NativeShortcutAction::StartRegionRecord => trigger_warm_capture_overlay(app, "record"),
+        NativeShortcutAction::QuickPinClipboard => trigger_quick_pin_action(app),
+        NativeShortcutAction::TogglePinsVisibility => trigger_toggle_pins_action(app),
+    }
+}
+
+/// 预抓取干净桌面快照与可视窗口列表，通知隐藏的 `capture-overlay` 先完成 Canvas 新帧绘制再无动画置顶呈现（零闪烁、零抖动）
+pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
+    let state = app.state::<AppNativeState>();
+    if state.recording_active.load(Ordering::Acquire) {
+        if intent == "record" {
+            emit_stop_active_recording(app);
+        }
+        return;
+    }
+
+    if state
+        .overlay_capturing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let was_visible = app
+        .get_webview_window("capture-overlay")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+
+    if was_visible {
+        let app_hide = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(overlay) = app_hide.get_webview_window("capture-overlay") {
+                let _ = overlay.hide();
+            }
+        });
+    }
+
+    let app_worker = app.clone();
+    let intent_owned = intent.to_string();
+
+    let spawn_res = thread::Builder::new()
+        .name("snaplite-overlay-wakeup".into())
+        .spawn(move || {
+            let worker_state = app_worker.state::<AppNativeState>();
+            let _guard = OverlayCaptureGuard(&worker_state.overlay_capturing);
+
+            // 仅当覆盖层原本已处于显示状态时等待 25ms 让 DWM 合成干净桌面；后台按 F1 时 0ms 零延迟抓取
+            if was_visible {
+                thread::sleep(Duration::from_millis(25));
+            }
+
+            let frame_res = worker_state.backend.capture_screen(None);
+            let windows = worker_state
+                .backend
+                .list_capturable_windows()
+                .unwrap_or_default();
+
+            let mut target_bounds: Option<CaptureRect> = None;
+            if let Ok(frame) = frame_res {
+                let rect = CaptureRect {
+                    x: frame.origin_x,
+                    y: frame.origin_y,
+                    width: frame.width,
+                    height: frame.height,
+                };
+                target_bounds = Some(rect);
+                if let Ok(mut bounds_guard) = worker_state.last_overlay_full_bounds.lock() {
+                    *bounds_guard = Some(rect);
+                };
+                if let Ok(mut guard) = worker_state.prepared_overlay.lock() {
+                    *guard = Some(PreparedOverlayPayload {
+                        frame,
+                        windows,
+                        intent: intent_owned.clone(),
+                    });
+                };
+            }
+
+            let seq = worker_state
+                .overlay_present_seq
+                .fetch_add(1, Ordering::AcqRel)
+                + 1;
+
+            // 第一阶段：在隐藏状态下预先对齐物理尺寸并通知前端把新截图画上 Canvas（避免显示上一帧残影或窗口跳变）
+            let app_ui = app_worker.clone();
+            let intent_for_js = intent_owned.clone();
+            let _ = app_worker.run_on_main_thread(move || {
+                let ui_state = app_ui.state::<AppNativeState>();
+                if let Some(overlay) = app_ui.get_webview_window("capture-overlay") {
+                    #[cfg(target_os = "windows")]
+                    if let Ok(raw) = overlay.hwnd() {
+                        ui_state.backend.prepare_overlay_window(raw.0 as isize);
+                    }
+
+                    let _ = overlay.set_ignore_cursor_events(false);
+                    let _ = overlay.set_always_on_top(true);
+                    if let Some(b) = target_bounds {
+                        let _ = overlay
+                            .set_position(Position::Physical(PhysicalPosition::new(b.x, b.y)));
+                        let _ = overlay
+                            .set_size(Size::Physical(PhysicalSize::new(b.width, b.height)));
+                    }
+                    let _ = overlay.emit("snaplite://overlay-activate", intent_for_js.clone());
+                    let js_intent = if intent_for_js == "record" {
+                        "record"
+                    } else {
+                        "capture"
+                    };
+                    let _ = overlay.eval(&format!(
+                        "window.dispatchEvent(new CustomEvent('snaplite:overlay-activate', {{ detail: '{js_intent}' }}));"
+                    ));
+                }
+                let _ = app_ui.emit("snaplite://overlay-activate", intent_for_js);
+            });
+
+            // 90ms 兜底保护：若冷启动首帧前端尚未回调 present_prepared_overlay，自动兜底置顶显示
+            let app_fallback = app_worker.clone();
+            let _ = thread::Builder::new()
+                .name("snaplite-overlay-present-fallback".into())
+                .spawn(move || {
+                    thread::sleep(Duration::from_millis(90));
+                    let st = app_fallback.state::<AppNativeState>();
+                    if st.overlay_present_seq.load(Ordering::Acquire) != seq {
+                        return;
+                    }
+                    let already_visible = app_fallback
+                        .get_webview_window("capture-overlay")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if !already_visible {
+                        let app_show = app_fallback.clone();
+                        let _ = app_fallback.run_on_main_thread(move || {
+                            present_overlay_on_main_thread(&app_show);
+                        });
+                    }
+                });
+        });
+
+    if spawn_res.is_err() {
+        state.overlay_capturing.store(false, Ordering::Release);
+    }
 }
 
 #[tauri::command]
@@ -374,10 +597,12 @@ fn start_recording(
     options: StartRecordingOptions,
     state: State<'_, AppNativeState>,
 ) -> Result<RecordingStarted, String> {
-    state
+    let started = state
         .backend
         .start_recording(options)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    state.recording_active.store(true, Ordering::Release);
+    Ok(started)
 }
 
 #[tauri::command]
@@ -401,6 +626,7 @@ fn stop_recording(
     session_id: String,
     state: State<'_, AppNativeState>,
 ) -> Result<RecordingSummary, String> {
+    state.recording_active.store(false, Ordering::Release);
     state
         .backend
         .stop_recording(&session_id)
@@ -487,45 +713,69 @@ async fn save_media_file(
     })
 }
 
-fn apply_global_shortcuts(
+/// 必须在主 Win32 UI 线程执行：Win32 `RegisterHotKey` / `UnregisterHotKey` 具有严格创建线程亲和性（跨线程调用会报 Error 1408 导致后台热键静默失效）
+fn apply_global_shortcuts_on_main_thread(
     app: &AppHandle,
     map: &ShortcutConfig,
-    state: &AppNativeState,
 ) -> ShortcutRegistrationStatus {
+    let state = app.state::<AppNativeState>();
+
+    // 同步更新无锁 Win32 WH_KEYBOARD_LL 低级键盘钩子绑定表（即使其他软件占用了 F1 的 RegisterHotKey 仍可在后台秒级响应）
+    let hook_status = state
+        .backend
+        .update_global_shortcut_hook(&NativeShortcutBindings {
+            start_capture: map.start_capture.clone(),
+            start_region_record: map.start_region_record.clone(),
+            quick_pin_clipboard: map.quick_pin_clipboard.clone(),
+            toggle_pins_visibility: map.toggle_pins_visibility.clone(),
+        })
+        .unwrap_or([false, false, false, false]);
+
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
 
     let mut next = RegisteredShortcuts::default();
     let mut errors: HashMap<String, String> = HashMap::new();
 
-    let mut try_bind = |field: &str, raw: &str| -> Option<Shortcut> {
+    let mut try_bind = |field: &str, raw: &str, hook_covered: bool| -> Option<Shortcut> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
         }
         let Some(sc) = parse_tauri_shortcut(trimmed) else {
-            errors.insert(
-                field.to_string(),
-                format!("快捷键「{trimmed}」格式无法被系统识别"),
-            );
+            if !hook_covered {
+                errors.insert(
+                    field.to_string(),
+                    format!("快捷键「{trimmed}」格式无法被系统识别"),
+                );
+            }
             return None;
         };
         match gs.register(sc) {
             Ok(()) => Some(sc),
             Err(err) => {
-                errors.insert(
-                    field.to_string(),
-                    format!("热键「{trimmed}」已被系统或其他软件占用 ({err})"),
-                );
+                // 若原生低级键盘钩子已成功接管该按键（如后台 F1），则不阻断用户使用；仅当双引擎均无法绑定时提示占用
+                if !hook_covered {
+                    errors.insert(
+                        field.to_string(),
+                        format!("热键「{trimmed}」已被系统或其他软件占用 ({err})"),
+                    );
+                }
                 None
             }
         }
     };
 
-    next.start_capture = try_bind("startCapture", &map.start_capture);
-    next.start_region_record = try_bind("startRegionRecord", &map.start_region_record);
-    next.quick_pin_clipboard = try_bind("quickPinClipboard", &map.quick_pin_clipboard);
-    next.toggle_pins_visibility = try_bind("togglePinsVisibility", &map.toggle_pins_visibility);
+    next.start_capture = try_bind("startCapture", &map.start_capture, hook_status[0]);
+    next.start_region_record =
+        try_bind("startRegionRecord", &map.start_region_record, hook_status[1]);
+    next.quick_pin_clipboard =
+        try_bind("quickPinClipboard", &map.quick_pin_clipboard, hook_status[2]);
+    next.toggle_pins_visibility = try_bind(
+        "togglePinsVisibility",
+        &map.toggle_pins_visibility,
+        hook_status[3],
+    );
 
     let status = ShortcutRegistrationStatus {
         ok: errors.is_empty(),
@@ -535,6 +785,9 @@ fn apply_global_shortcuts(
     if let Ok(mut guard) = state.active_shortcuts.lock() {
         *guard = next;
     };
+    if let Ok(mut cfg_guard) = state.applied_shortcut_cfg.lock() {
+        *cfg_guard = Some(map.clone());
+    };
     if let Ok(mut status_guard) = state.shortcut_status.lock() {
         *status_guard = status.clone();
     };
@@ -543,13 +796,80 @@ fn apply_global_shortcuts(
 }
 
 #[tauri::command]
-fn register_global_shortcuts(
+async fn register_global_shortcuts(
     app: AppHandle,
     map: ShortcutConfig,
-    state: State<'_, AppNativeState>,
 ) -> Result<ShortcutRegistrationStatus, String> {
     save_persisted_native_shortcuts(&app, &map);
-    Ok(apply_global_shortcuts(&app, &map, &state))
+
+    {
+        let state = app.state::<AppNativeState>();
+        // 录入并应用新快捷键后的 700ms 冷却期内忽略由于按键抬起/连发产生的残余热键事件，彻底杜绝设置快捷键时误触发截图
+        state
+            .ignore_shortcuts_until_ms
+            .store(now_epoch_ms() + 700, Ordering::SeqCst);
+    }
+
+    let (tx, rx) = mpsc::sync_channel::<ShortcutRegistrationStatus>(1);
+    let app_main = app.clone();
+    let map_main = map.clone();
+
+    app.run_on_main_thread(move || {
+        let status = apply_global_shortcuts_on_main_thread(&app_main, &map_main);
+        let _ = tx.send(status);
+    })
+    .map_err(|e| e.to_string())?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|e| format!("Main-thread shortcut registration timed out: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_shortcut_recording(app: AppHandle, paused: bool) -> Result<(), String> {
+    {
+        let state = app.state::<AppNativeState>();
+        state
+            .shortcut_recording_paused
+            .store(paused, Ordering::SeqCst);
+        state
+            .ignore_shortcuts_until_ms
+            .store(now_epoch_ms() + 700, Ordering::SeqCst);
+        state.backend.set_shortcut_recording_paused(paused);
+    }
+
+    // 在主 UI 线程同步解绑/恢复内核级 RegisterHotKey，确保设置页按下 F1/F2/F3 时按键直接送达前端输入框而绝不触发全局截图
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    let app_main = app.clone();
+    app.run_on_main_thread(move || {
+        if paused {
+            let _ = app_main.global_shortcut().unregister_all();
+        } else {
+            let st = app_main.state::<AppNativeState>();
+            st.ignore_shortcuts_until_ms
+                .store(now_epoch_ms() + 650, Ordering::SeqCst);
+            let cfg_opt = st
+                .applied_shortcut_cfg
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(cfg) = cfg_opt {
+                let _ = apply_global_shortcuts_on_main_thread(&app_main, &cfg);
+            }
+        }
+        let _ = tx.send(());
+    })
+    .map_err(|e| e.to_string())?;
+
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _ = rx.recv_timeout(Duration::from_millis(800));
+    })
+    .await;
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -594,19 +914,119 @@ fn consume_prepared_overlay(
 }
 
 #[tauri::command]
-fn hide_capture_overlay(app: AppHandle) -> Result<(), String> {
-    if let Some(overlay) = app.get_webview_window("capture-overlay") {
-        let _ = overlay.set_ignore_cursor_events(false);
-        let _ = overlay.hide();
-    }
+fn present_prepared_overlay(app: AppHandle) -> Result<(), String> {
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        present_overlay_on_main_thread(&app_ui);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn hide_capture_overlay(app: AppHandle) -> Result<(), String> {
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    let app_ui = app.clone();
+    app.run_on_main_thread(move || {
+        let ui_state = app_ui.state::<AppNativeState>();
+        if let Some(overlay) = app_ui.get_webview_window("capture-overlay") {
+            #[cfg(target_os = "windows")]
+            if let Ok(raw) = overlay.hwnd() {
+                ui_state.backend.prepare_overlay_window(raw.0 as isize);
+            }
+            let _ = overlay.set_ignore_cursor_events(false);
+            let _ = overlay.hide();
+        }
+        let _ = tx.send(());
+    })
+    .map_err(|e| e.to_string())?;
+
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _ = rx.recv_timeout(Duration::from_millis(300));
+    })
+    .await;
+
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_main_window(app: AppHandle) -> Result<(), String> {
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(main_win) = app_ui.get_webview_window("main") {
+            let _ = main_win.hide();
+        }
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn set_overlay_click_through(app: AppHandle, ignore: bool) -> Result<(), String> {
-    if let Some(overlay) = app.get_webview_window("capture-overlay") {
-        let _ = overlay.set_ignore_cursor_events(ignore);
-    }
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(overlay) = app_ui.get_webview_window("capture-overlay") {
+            let _ = overlay.set_ignore_cursor_events(ignore);
+        }
+    });
+    Ok(())
+}
+
+/// 切换桌面端录制态迷你悬浮条 / 纯静默隐藏模式：
+/// - `active = true, silent_hidden = true`：完全隐藏覆盖层（0 UI 干扰，纯静默后台录制，按 F2 结束）
+/// - `active = true, silent_hidden = false`：将 `capture-overlay` 收缩至仅包裹选区外侧的迷你停止胶囊且保持可点击（选区与桌面其余区域 100% 无遮挡可正常操作，同时「停止」按钮 100% 可点击）
+/// - `active = false`：恢复全屏覆盖层尺寸以展示录制结果小窗
+#[tauri::command]
+fn set_overlay_recording_pill_mode(
+    app: AppHandle,
+    active: bool,
+    pill_rect: Option<CaptureRect>,
+    silent_hidden: bool,
+) -> Result<(), String> {
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let ui_state = app_ui.state::<AppNativeState>();
+        let Some(overlay) = app_ui.get_webview_window("capture-overlay") else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        if let Ok(raw) = overlay.hwnd() {
+            ui_state.backend.prepare_overlay_window(raw.0 as isize);
+        }
+        let _ = overlay.set_ignore_cursor_events(false);
+
+        if active {
+            if silent_hidden {
+                let _ = overlay.hide();
+            } else if let Some(r) = pill_rect {
+                let _ = overlay.set_always_on_top(true);
+                let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(r.x, r.y)));
+                let _ = overlay.set_size(Size::Physical(PhysicalSize::new(
+                    r.width.max(120),
+                    r.height.max(32),
+                )));
+                let _ = overlay.show();
+            }
+        } else {
+            let full = ui_state
+                .last_overlay_full_bounds
+                .lock()
+                .ok()
+                .and_then(|g| *g);
+            if let Some(b) = full {
+                if b.width > 0 && b.height > 0 {
+                    let _ =
+                        overlay.set_position(Position::Physical(PhysicalPosition::new(b.x, b.y)));
+                    let _ =
+                        overlay.set_size(Size::Physical(PhysicalSize::new(b.width, b.height)));
+                }
+            } else if let Ok(Some(monitor)) = overlay.primary_monitor() {
+                let _ = overlay.set_position(Position::Physical(*monitor.position()));
+                let _ = overlay.set_size(Size::Physical(*monitor.size()));
+            }
+            let _ = overlay.set_always_on_top(true);
+            let _ = overlay.show();
+            let _ = overlay.set_focus();
+        }
+    });
     Ok(())
 }
 
@@ -705,7 +1125,11 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                 // 350ms 防抖保护：单击与双击左键均直接进入选区截图，且避免双击重复触发两次抓取
                 if now.saturating_sub(prev) >= 350 {
                     st.last_tray_capture_ms.store(now, Ordering::Relaxed);
-                    trigger_warm_capture_overlay(app_handle, "capture");
+                    if st.recording_active.load(Ordering::Acquire) {
+                        emit_stop_active_recording(app_handle);
+                    } else {
+                        trigger_warm_capture_overlay(app_handle, "capture");
+                    }
                 }
             }
         })
@@ -758,13 +1182,21 @@ pub fn run() {
         backend: create_platform_backend(),
         close_to_tray: AtomicBool::new(true),
         pins_visible: AtomicBool::new(true),
+        shortcut_recording_paused: AtomicBool::new(false),
+        recording_active: AtomicBool::new(false),
+        overlay_capturing: AtomicBool::new(false),
+        ignore_shortcuts_until_ms: AtomicU64::new(0),
+        overlay_present_seq: AtomicU64::new(0),
         last_tray_capture_ms: AtomicU64::new(0),
+        last_shortcut_dispatch: Mutex::new((None, 0)),
         active_shortcuts: Mutex::new(RegisteredShortcuts::default()),
+        applied_shortcut_cfg: Mutex::new(None),
         shortcut_status: Mutex::new(ShortcutRegistrationStatus {
             ok: true,
             errors: HashMap::new(),
         }),
         prepared_overlay: Mutex::new(None),
+        last_overlay_full_bounds: Mutex::new(None),
         autostart_menu_item: Mutex::new(None),
     };
 
@@ -781,13 +1213,13 @@ pub fn run() {
             let pressed_id = shortcut.id();
 
             if reg.start_capture.as_ref().map(|s| s.id()) == Some(pressed_id) {
-                trigger_warm_capture_overlay(app, "capture");
+                dispatch_global_shortcut_action(app, NativeShortcutAction::StartCapture);
             } else if reg.start_region_record.as_ref().map(|s| s.id()) == Some(pressed_id) {
-                trigger_warm_capture_overlay(app, "record");
+                dispatch_global_shortcut_action(app, NativeShortcutAction::StartRegionRecord);
             } else if reg.quick_pin_clipboard.as_ref().map(|s| s.id()) == Some(pressed_id) {
-                trigger_quick_pin_action(app);
+                dispatch_global_shortcut_action(app, NativeShortcutAction::QuickPinClipboard);
             } else if reg.toggle_pins_visibility.as_ref().map(|s| s.id()) == Some(pressed_id) {
-                trigger_toggle_pins_action(app);
+                dispatch_global_shortcut_action(app, NativeShortcutAction::TogglePinsVisibility);
             }
         })
         .build();
@@ -802,10 +1234,50 @@ pub fn run() {
         .setup(|app| {
             setup_system_tray(app.handle())?;
 
-            // 启动时直接读取用户持久化的全局快捷键（若未自定义则使用默认 F1 / F2 / F3 / Shift+F3）
-            let startup_cfg = load_persisted_native_shortcuts(app.handle());
             let state = app.state::<AppNativeState>();
-            let _ = apply_global_shortcuts(app.handle(), &startup_cfg, &state);
+
+            // 预调整隐藏的 capture-overlay 为主显示器物理尺寸，并预先关闭 DWM 过渡动画以消除首次弹出抖动
+            if let Some(overlay) = app.get_webview_window("capture-overlay") {
+                #[cfg(target_os = "windows")]
+                if let Ok(raw) = overlay.hwnd() {
+                    state.backend.prepare_overlay_window(raw.0 as isize);
+                }
+                if let Ok(Some(monitor)) = overlay.primary_monitor() {
+                    let pos = monitor.position();
+                    let size = monitor.size();
+                    let _ = overlay.set_position(Position::Physical(*pos));
+                    let _ = overlay.set_size(Size::Physical(*size));
+                    if let Ok(mut bounds_guard) = state.last_overlay_full_bounds.lock() {
+                        *bounds_guard = Some(CaptureRect {
+                            x: pos.x,
+                            y: pos.y,
+                            width: size.width,
+                            height: size.height,
+                        });
+                    };
+                }
+            }
+
+            // 安装原生系统级低级键盘钩子兜底（Windows WH_KEYBOARD_LL），并在主 UI 线程完成首次全局热键注册
+            let hook_app = app.handle().clone();
+            let _ = state
+                .backend
+                .install_global_shortcut_hook(Box::new(move |action| {
+                    dispatch_global_shortcut_action(&hook_app, action);
+                }));
+
+            let startup_cfg = load_persisted_native_shortcuts(app.handle());
+            let _ = apply_global_shortcuts_on_main_thread(app.handle(), &startup_cfg);
+
+            // 启动静默进入系统托盘后弹出右下角无焦点抢占提示，让用户明确感知 SnapLite 已就绪
+            let startup_subtitle = format!(
+                "按 {} 截图 · {} 录制 · 右键托盘打开设置",
+                startup_cfg.start_capture, startup_cfg.start_region_record
+            );
+            state
+                .backend
+                .show_tray_startup_notice("SnapLite 已在系统托盘就绪", &startup_subtitle);
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -842,13 +1314,17 @@ pub fn run() {
             set_launch_at_login,
             save_media_file,
             register_global_shortcuts,
+            set_shortcut_recording,
             get_shortcut_registration_status,
             notify_history_updated,
             set_close_to_tray,
             trigger_capture_overlay,
             consume_prepared_overlay,
+            present_prepared_overlay,
             hide_capture_overlay,
+            hide_main_window,
             set_overlay_click_through,
+            set_overlay_recording_pill_mode,
             open_in_folder
         ])
         .run(tauri::generate_context!())

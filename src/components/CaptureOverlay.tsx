@@ -27,7 +27,13 @@ import type {
   RecordingFormat,
   WindowRectInfo,
 } from '../types/snaplite';
-import { composeAnnotatedSelection, renderAnnotationsToContext } from '../utils/annotationRenderer';
+import {
+  composeAnnotatedSelection,
+  findTextAnnotationAtPoint,
+  getTextAnnotationBounds,
+  getTextAnnotationFontSize,
+  renderAnnotationsToContext,
+} from '../utils/annotationRenderer';
 import { formatColorValue, rgbToHex, type ColorDisplayMode, type RGBColor } from '../utils/color';
 import {
   clampRectToViewport,
@@ -75,6 +81,15 @@ type InteractionState =
       startY: number;
       initialRect: CaptureRect;
     }
+  | {
+      kind: 'moving-annotation';
+      id: string;
+      startX: number;
+      startY: number;
+      origStart: { x: number; y: number };
+      moved: boolean;
+      baseSnapshot: AnnotationItem[];
+    }
   | { kind: 'annotating'; draft: AnnotationItem };
 
 export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
@@ -107,9 +122,15 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   const [strokeColor, setStrokeColor] = useState(settings.defaultStrokeColor);
   const [strokeWidth, setStrokeWidth] = useState<number>(settings.defaultStrokeWidth);
   const [annotations, setAnnotations] = useState<AnnotationItem[]>([]);
+  const [selectedAnnotationId, setSelectedAnnotationId] = useState<string | null>(null);
   const [redoStack, setRedoStack] = useState<AnnotationItem[][]>([]);
   const [historyStack, setHistoryStack] = useState<AnnotationItem[][]>([]);
-  const [textDraft, setTextDraft] = useState<{ x: number; y: number; value: string } | null>(null);
+  const [textDraft, setTextDraft] = useState<{
+    x: number;
+    y: number;
+    value: string;
+    editingId: string | null;
+  } | null>(null);
 
   const annotationCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const textInputRef = useRef<HTMLInputElement | null>(null);
@@ -151,7 +172,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
 
   const highlightedRect: CaptureRect | null = selection ?? snappedWindow?.rect ?? null;
 
-  // 绘制选区内实时矢量标注
+  // 绘制选区内实时矢量标注（二次编辑某条文字期间暂时隐藏画布上的原文字，避免重影）
   useEffect(() => {
     const canvas = annotationCanvasRef.current;
     if (!canvas || !selection) return;
@@ -164,11 +185,14 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.save();
     ctx.scale(dpr, dpr);
+    const visibleSaved = textDraft?.editingId
+      ? annotations.filter((item) => item.id !== textDraft.editingId)
+      : annotations;
     const itemsToDraw =
-      interaction.kind === 'annotating' ? [...annotations, interaction.draft] : annotations;
+      interaction.kind === 'annotating' ? [...visibleSaved, interaction.draft] : visibleSaved;
     renderAnnotationsToContext(ctx, itemsToDraw, sourceCanvas, selection, dpr);
     ctx.restore();
-  }, [selection, annotations, interaction, sourceCanvas]);
+  }, [selection, annotations, interaction, sourceCanvas, textDraft?.editingId]);
 
   const pushAnnotation = useCallback(
     (item: AnnotationItem) => {
@@ -185,6 +209,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     setRedoStack((prev) => [...prev, annotations]);
     setHistoryStack((prev) => prev.slice(0, -1));
     setAnnotations(previous);
+    setSelectedAnnotationId(null);
   }, [historyStack, annotations]);
 
   const handleRedo = useCallback(() => {
@@ -193,13 +218,49 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     setHistoryStack((prev) => [...prev, annotations]);
     setRedoStack((prev) => prev.slice(0, -1));
     setAnnotations(next);
+    setSelectedAnnotationId(null);
   }, [redoStack, annotations]);
 
-  const commitTextDraft = useCallback(() => {
-    if (!textDraft) return;
+  const openTextEditorForItem = useCallback((item: AnnotationItem) => {
+    setSelectedAnnotationId(item.id);
+    setStrokeColor(item.color);
+    setStrokeWidth(item.strokeWidth);
+    setTextDraft({
+      x: item.start.x,
+      y: item.start.y,
+      value: item.text ?? '',
+      editingId: item.id,
+    });
+    window.setTimeout(() => {
+      textInputRef.current?.focus();
+      textInputRef.current?.select();
+    }, 10);
+  }, []);
+
+  const resolveAnnotationsWithPendingDraft = useCallback((): AnnotationItem[] => {
+    if (!textDraft) return annotations;
     const trimmed = textDraft.value.trim();
-    if (trimmed) {
-      pushAnnotation({
+    if (textDraft.editingId) {
+      if (!trimmed) {
+        return annotations.filter((a) => a.id !== textDraft.editingId);
+      }
+      return annotations.map((a) =>
+        a.id === textDraft.editingId
+          ? {
+              ...a,
+              text: trimmed,
+              color: strokeColor,
+              strokeWidth,
+              start: { x: textDraft.x, y: textDraft.y },
+              end: { x: textDraft.x, y: textDraft.y },
+            }
+          : a
+      );
+    }
+    if (!trimmed) return annotations;
+    return [
+      ...annotations,
+      {
         id: `ann_${Date.now()}`,
         tool: 'text',
         color: strokeColor,
@@ -207,29 +268,87 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         start: { x: textDraft.x, y: textDraft.y },
         end: { x: textDraft.x, y: textDraft.y },
         text: trimmed,
+      },
+    ];
+  }, [textDraft, annotations, strokeColor, strokeWidth]);
+
+  const commitTextDraft = useCallback(() => {
+    if (!textDraft) return;
+    const trimmed = textDraft.value.trim();
+    if (textDraft.editingId) {
+      const targetId = textDraft.editingId;
+      const existing = annotations.find((a) => a.id === targetId);
+      if (!trimmed) {
+        setHistoryStack((prev) => [...prev, annotations]);
+        setRedoStack([]);
+        setAnnotations((prev) => prev.filter((a) => a.id !== targetId));
+        setSelectedAnnotationId(null);
+      } else if (
+        existing &&
+        (existing.text !== trimmed ||
+          existing.color !== strokeColor ||
+          existing.strokeWidth !== strokeWidth)
+      ) {
+        setHistoryStack((prev) => [...prev, annotations]);
+        setRedoStack([]);
+        setAnnotations((prev) =>
+          prev.map((a) =>
+            a.id === targetId
+              ? {
+                  ...a,
+                  text: trimmed,
+                  color: strokeColor,
+                  strokeWidth,
+                }
+              : a
+          )
+        );
+        setSelectedAnnotationId(targetId);
+      }
+    } else if (trimmed) {
+      const newId = `ann_${Date.now()}`;
+      pushAnnotation({
+        id: newId,
+        tool: 'text',
+        color: strokeColor,
+        strokeWidth,
+        start: { x: textDraft.x, y: textDraft.y },
+        end: { x: textDraft.x, y: textDraft.y },
+        text: trimmed,
       });
+      setSelectedAnnotationId(newId);
     }
     setTextDraft(null);
-  }, [textDraft, strokeColor, strokeWidth, pushAnnotation]);
+  }, [textDraft, annotations, strokeColor, strokeWidth, pushAnnotation]);
+
+  const deleteSelectedAnnotation = useCallback(() => {
+    if (!selectedAnnotationId) return;
+    if (!annotations.some((a) => a.id === selectedAnnotationId)) return;
+    setHistoryStack((prev) => [...prev, annotations]);
+    setRedoStack([]);
+    setAnnotations((prev) => prev.filter((a) => a.id !== selectedAnnotationId));
+    setSelectedAnnotationId(null);
+  }, [selectedAnnotationId, annotations]);
 
   const exportFinalDataUrl = useCallback(
     (format: 'png' | 'jpg' | 'webp' = 'png') => {
       if (!selection || !sourceCanvas) return '';
+      const mergedAnnotations = resolveAnnotationsWithPendingDraft();
       return composeAnnotatedSelection(
         sourceCanvas,
         selection,
-        annotations,
+        mergedAnnotations,
         format,
         settings.jpgQuality
       );
     },
-    [selection, sourceCanvas, annotations, settings.jpgQuality]
+    [selection, sourceCanvas, resolveAnnotationsWithPendingDraft, settings.jpgQuality]
   );
 
   const triggerCopyClose = useCallback(() => {
     if (!selection) return;
-    commitTextDraft();
     const pngUrl = exportFinalDataUrl('png');
+    commitTextDraft();
     if (pngUrl) {
       onCopyAndClose(pngUrl, selection);
     }
@@ -237,8 +356,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
 
   const triggerSave = useCallback(() => {
     if (!selection) return;
-    commitTextDraft();
     const url = exportFinalDataUrl(settings.imageFormat);
+    commitTextDraft();
     if (url) {
       onSaveImage(url, selection);
     }
@@ -246,8 +365,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
 
   const triggerPin = useCallback(() => {
     if (!selection) return;
-    commitTextDraft();
     const pngUrl = exportFinalDataUrl('png');
+    commitTextDraft();
     if (pngUrl) {
       onPinSelection(pngUrl, selection);
     }
@@ -308,6 +427,12 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         return;
       }
 
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedAnnotationId) {
+        e.preventDefault();
+        deleteSelectedAnnotation();
+        return;
+      }
+
       if (e.key === 'Enter' && selection) {
         e.preventDefault();
         triggerCopyClose();
@@ -334,6 +459,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     handleRedo,
     triggerSave,
     triggerCopyClose,
+    selectedAnnotationId,
+    deleteSelectedAnnotation,
     selection,
     viewport,
   ]);
@@ -374,6 +501,14 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     }
   };
 
+  const findHitTextAnnotation = useCallback(
+    (localX: number, localY: number): AnnotationItem | null => {
+      const ctx = annotationCanvasRef.current?.getContext('2d') ?? null;
+      return findTextAnnotationAtPoint(localX, localY, annotations, ctx);
+    },
+    [annotations]
+  );
+
   const handleSelectionMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0 || !selection) return;
     e.stopPropagation();
@@ -384,6 +519,28 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     if (textDraft) {
       commitTextDraft();
     }
+
+    // 无论在常规选择态还是文字工具态，点击已有文字均可直接选中、拖拽移动或二次编辑
+    if (activeTool === 'select' || activeTool === 'text') {
+      const hitText = findHitTextAnnotation(localX, localY);
+      if (hitText) {
+        setSelectedAnnotationId(hitText.id);
+        setStrokeColor(hitText.color);
+        setStrokeWidth(hitText.strokeWidth);
+        setInteraction({
+          kind: 'moving-annotation',
+          id: hitText.id,
+          startX: e.clientX,
+          startY: e.clientY,
+          origStart: { ...hitText.start },
+          moved: false,
+          baseSnapshot: annotations,
+        });
+        return;
+      }
+    }
+
+    setSelectedAnnotationId(null);
 
     if (activeTool === 'select') {
       setInteraction({
@@ -396,7 +553,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     }
 
     if (activeTool === 'text') {
-      setTextDraft({ x: localX, y: localY, value: '' });
+      setTextDraft({ x: localX, y: localY, value: '', editingId: null });
       window.setTimeout(() => textInputRef.current?.focus(), 10);
       return;
     }
@@ -462,6 +619,31 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       return;
     }
 
+    if (interaction.kind === 'moving-annotation' && selection) {
+      const dx = cx - interaction.startX;
+      const dy = cy - interaction.startY;
+      if (!interaction.moved && Math.hypot(dx, dy) < 3) {
+        return;
+      }
+      const nextX = Math.max(2, Math.min(selection.width - 24, Math.round(interaction.origStart.x + dx)));
+      const nextY = Math.max(2, Math.min(selection.height - 18, Math.round(interaction.origStart.y + dy)));
+      setAnnotations((prev) =>
+        prev.map((a) =>
+          a.id === interaction.id
+            ? {
+                ...a,
+                start: { x: nextX, y: nextY },
+                end: { x: nextX, y: nextY },
+              }
+            : a
+        )
+      );
+      if (!interaction.moved) {
+        setInteraction({ ...interaction, moved: true });
+      }
+      return;
+    }
+
     if (interaction.kind === 'resizing') {
       const dx = cx - interaction.startX;
       const dy = cy - interaction.startY;
@@ -517,6 +699,19 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       return;
     }
 
+    if (interaction.kind === 'moving-annotation') {
+      const targetItem = annotations.find((a) => a.id === interaction.id);
+      if (interaction.moved) {
+        setHistoryStack((prev) => [...prev, interaction.baseSnapshot]);
+        setRedoStack([]);
+      } else if (activeTool === 'text' && targetItem) {
+        // 在文字工具激活时单击已有文字，直接进入二次文字修改态
+        openTextEditorForItem(targetItem);
+      }
+      setInteraction({ kind: 'idle' });
+      return;
+    }
+
     if (interaction.kind === 'annotating') {
       pushAnnotation(interaction.draft);
       setInteraction({ kind: 'idle' });
@@ -528,7 +723,21 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     }
   };
 
-  const toolbarHasStyleStrip = activeTool !== 'select';
+  const selectedTextItem = useMemo(
+    () =>
+      selectedAnnotationId
+        ? annotations.find((a) => a.id === selectedAnnotationId && a.tool === 'text') ?? null
+        : null,
+    [annotations, selectedAnnotationId]
+  );
+
+  const selectedTextBounds = useMemo(() => {
+    if (!selectedTextItem || textDraft?.editingId === selectedTextItem.id) return null;
+    const ctx = annotationCanvasRef.current?.getContext('2d') ?? null;
+    return getTextAnnotationBounds(selectedTextItem, ctx);
+  }, [selectedTextItem, textDraft?.editingId]);
+
+  const toolbarHasStyleStrip = activeTool !== 'select' || selectedTextItem !== null;
   const toolbarPos = useMemo(() => {
     if (!selection) return null;
     return computeFloatingToolbarPosition(
@@ -648,6 +857,13 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           onMouseDown={handleSelectionMouseDown}
           onDoubleClick={(e) => {
             e.stopPropagation();
+            const localX = e.clientX - selection.x;
+            const localY = e.clientY - selection.y;
+            const hitText = findHitTextAnnotation(localX, localY);
+            if (hitText) {
+              openTextEditorForItem(hitText);
+              return;
+            }
             if (activeTool === 'select') {
               triggerCopyClose();
             }
@@ -684,7 +900,26 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
             className="pointer-events-none absolute inset-0 h-full w-full"
           />
 
-          {/* 文字标注内联输入框 */}
+          {/* 已选中文字批注的高亮虚线选中框（支持直接拖动改位置、双击二次编辑或按 Del 删除，不写入导出图像） */}
+          {selectedTextItem && selectedTextBounds && (
+            <div
+              data-testid="selected-text-annotation-box"
+              title="拖拽移动 · 双击修改文字 · Del 删除"
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                openTextEditorForItem(selectedTextItem);
+              }}
+              style={{
+                left: selectedTextBounds.x,
+                top: selectedTextBounds.y,
+                width: selectedTextBounds.width,
+                height: selectedTextBounds.height,
+              }}
+              className="pointer-events-none absolute z-15 rounded-xs border border-dashed border-sky-400 bg-sky-400/8"
+            />
+          )}
+
+          {/* 文字标注所见即所得无描边内联输入框 */}
           {textDraft && (
             <input
               ref={textInputRef}
@@ -695,6 +930,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
                 setTextDraft((prev) => (prev ? { ...prev, value: e.target.value } : null))
               }
               onMouseDown={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
               onKeyDown={(e) => {
                 e.stopPropagation();
                 if (e.key === 'Enter') {
@@ -706,13 +942,15 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
                 }
               }}
               onBlur={commitTextDraft}
-              placeholder="输入批注，回车确认"
+              placeholder="输入文字，回车确认"
               style={{
-                left: Math.min(textDraft.x, Math.max(0, selection.width - 140)),
-                top: Math.min(textDraft.y, Math.max(0, selection.height - 30)),
+                left: Math.min(textDraft.x, Math.max(0, selection.width - 150)),
+                top: Math.min(textDraft.y, Math.max(0, selection.height - 32)),
                 color: strokeColor,
+                fontSize: `${getTextAnnotationFontSize(strokeWidth)}px`,
+                lineHeight: 1.32,
               }}
-              className="absolute z-20 min-w-[140px] rounded border border-sky-400 bg-slate-900/90 px-2 py-0.5 text-sm font-semibold outline-none"
+              className="absolute z-20 min-w-[140px] rounded-xs border border-dashed border-sky-400 bg-slate-950/30 px-1.5 py-0.5 font-semibold outline-none backdrop-blur-[1px]"
             />
           )}
 
@@ -876,16 +1114,27 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
             </button>
           </div>
 
-          {/* 颜色与粗细二级属性胶囊（激活任意标注工具时展开） */}
+          {/* 颜色与粗细二级属性胶囊（激活标注工具或选中已有文字批注时展开，支持直接改色、改字号、重编辑与删除） */}
           {toolbarHasStyleStrip && (
             <div className="flex items-center gap-2 rounded-lg border border-slate-300/90 bg-white/95 px-2.5 py-1.5 shadow-lg backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/95">
-              <div className="flex items-center gap-1.5" role="group" aria-label="画笔粗细">
+              <div className="flex items-center gap-1.5" role="group" aria-label="画笔粗细与字号">
                 {STROKE_WIDTH_OPTIONS.map((w) => (
                   <button
                     key={w}
                     type="button"
                     aria-label={`粗细 ${w}px`}
-                    onClick={() => setStrokeWidth(w)}
+                    onClick={() => {
+                      setStrokeWidth(w);
+                      if (selectedTextItem) {
+                        setHistoryStack((prev) => [...prev, annotations]);
+                        setRedoStack([]);
+                        setAnnotations((prev) =>
+                          prev.map((a) =>
+                            a.id === selectedTextItem.id ? { ...a, strokeWidth: w } : a
+                          )
+                        );
+                      }
+                    }}
                     className={`flex h-6 w-6 items-center justify-center rounded transition-colors ${
                       strokeWidth === w
                         ? 'bg-sky-500/20 ring-1 ring-sky-500'
@@ -908,7 +1157,18 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
                     key={c}
                     type="button"
                     aria-label={`选择颜色 ${c}`}
-                    onClick={() => setStrokeColor(c)}
+                    onClick={() => {
+                      setStrokeColor(c);
+                      if (selectedTextItem) {
+                        setHistoryStack((prev) => [...prev, annotations]);
+                        setRedoStack([]);
+                        setAnnotations((prev) =>
+                          prev.map((a) =>
+                            a.id === selectedTextItem.id ? { ...a, color: c } : a
+                          )
+                        );
+                      }
+                    }}
                     className={`h-4 w-4 rounded-full border border-slate-400/50 transition-transform ${
                       strokeColor === c ? 'scale-115 ring-2 ring-sky-500 ring-offset-1 dark:ring-offset-slate-900' : ''
                     }`}
@@ -916,6 +1176,28 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
                   />
                 ))}
               </div>
+
+              {selectedTextItem && (
+                <>
+                  <div className="h-3.5 w-px bg-slate-200 dark:bg-slate-700" />
+                  <button
+                    type="button"
+                    aria-label="编辑选中文字"
+                    onClick={() => openTextEditorForItem(selectedTextItem)}
+                    className="rounded px-2 py-0.5 text-[11px] font-medium text-sky-600 hover:bg-sky-500/10 dark:text-sky-400"
+                  >
+                    编辑文字
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="删除选中文字"
+                    onClick={deleteSelectedAnnotation}
+                    className="rounded px-1.5 py-0.5 text-[11px] font-medium text-rose-500 hover:bg-rose-500/10"
+                  >
+                    删除
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>

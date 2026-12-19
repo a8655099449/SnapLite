@@ -139,6 +139,22 @@ impl std::fmt::Display for PlatformError {
 
 pub type PlatformResult<T> = Result<T, PlatformError>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeShortcutAction {
+    StartCapture,
+    StartRegionRecord,
+    QuickPinClipboard,
+    TogglePinsVisibility,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NativeShortcutBindings {
+    pub start_capture: String,
+    pub start_region_record: String,
+    pub quick_pin_clipboard: String,
+    pub toggle_pins_visibility: String,
+}
+
 /// 跨平台屏幕捕获、原生轻量位图贴图与无 FFmpeg 选框录制契约：
 /// - Windows 首发：GDI/DWM 捕获 + Win32 Layered 位图贴图窗 + MediaFoundation H.264 硬编 + `gif` 流式写盘
 /// - macOS 预留：ScreenCaptureKit + NSWindow/NSImageView + AVAssetWriter (VideoToolbox)
@@ -175,6 +191,34 @@ pub trait PlatformCaptureBackend: Send + Sync {
     fn get_launch_at_login(&self) -> PlatformResult<bool>;
 
     fn set_launch_at_login(&self, enabled: bool) -> PlatformResult<bool>;
+
+    /// 安装系统级低级键盘钩子兜底（Windows `WH_KEYBOARD_LL`），解决应用在后台时 `F1` 等无修饰键热键冲突或失效
+    fn install_global_shortcut_hook(
+        &self,
+        _callback: Box<dyn Fn(NativeShortcutAction) + Send + Sync + 'static>,
+    ) -> PlatformResult<bool> {
+        Ok(false)
+    }
+
+    /// 无锁同步更新低级键盘钩子的快捷键绑定表；返回每个字段是否已由原生钩子接管
+    fn update_global_shortcut_hook(
+        &self,
+        _bindings: &NativeShortcutBindings,
+    ) -> PlatformResult<[bool; 4]> {
+        Ok([false, false, false, false])
+    }
+
+    /// 在用户在偏好设置中录入新快捷键期间临时挂起低级键盘钩子拦截
+    fn set_shortcut_recording_paused(&self, _paused: bool) {}
+
+    /// 预配置覆盖层窗口属性（如禁用 Windows DWM 缩放/弹出过渡动画），消除打开或退出选区时的画面抖动
+    fn prepare_overlay_window(&self, _raw_hwnd: isize) {}
+
+    /// 突破后台进程的窗口前台锁（Windows Foreground Lock），确保后台按 F1 时选区覆盖层立即置顶并获取键盘焦点
+    fn activate_overlay_window(&self, _raw_hwnd: isize, _rect: CaptureRect) {}
+
+    /// 静默启动驻留系统托盘后弹出轻量无焦点抢占的就绪提示卡片（不受系统勿扰模式吞通知影响）
+    fn show_tray_startup_notice(&self, _title: &str, _subtitle: &str) {}
 }
 
 pub fn create_platform_backend() -> Box<dyn PlatformCaptureBackend> {

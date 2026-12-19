@@ -20,11 +20,17 @@ import {
 import { CaptureOverlay } from './components/CaptureOverlay';
 import { PinLayer } from './components/PinLayer';
 import {
+  MINI_RECORDING_PILL_HEIGHT,
+  MINI_RECORDING_PILL_WIDTH,
   RecordingOverlay,
+  computeInitialRecordingPillPosition,
   type RecordingLifecyclePhase,
 } from './components/RecordingOverlay';
 import { RecordingResultModal } from './components/RecordingResultModal';
-import { SettingsModal } from './components/SettingsModal';
+import {
+  SettingsModal,
+  isShortcutCaptureGuardActive,
+} from './components/SettingsModal';
 import {
   HISTORY_STORAGE_KEY,
   SETTINGS_STORAGE_KEY,
@@ -50,7 +56,6 @@ import type {
 import {
   captureBridge,
   dataUrlToUint8Array,
-  getWebSessionEstimatedBytes,
   isTauriDesktopRuntime,
   isTauriOverlayWindow,
   listenTauriEvent,
@@ -76,11 +81,11 @@ interface ActiveRecordingState {
   countdownLeft: number;
   sessionId: string | null;
   elapsedMs: number;
-  estimatedBytes: number;
   fps: number;
   gifScale: 1 | 0.75 | 0.5;
   showCursor: boolean;
   recordAudio: boolean;
+  silentHidden: boolean;
 }
 
 export default function App() {
@@ -240,6 +245,21 @@ export default function App() {
     );
   }, [isOverlayWindow, settings.autoCheckUpdates, settings.githubRepo, showToast]);
 
+  // Web 预览模式首次启动展示轻量托盘就绪提示（桌面端由原生 Win32 右下角非抢焦点卡片承接）
+  const startupNoticeShownRef = useRef(false);
+  useEffect(() => {
+    if (isDesktopRuntime || startupNoticeShownRef.current) return;
+    startupNoticeShownRef.current = true;
+    showToast(
+      `SnapLite 已在托盘就绪 · 按 ${settings.shortcuts.startCapture} 截图 · ${settings.shortcuts.startRegionRecord} 录制`
+    );
+  }, [
+    isDesktopRuntime,
+    settings.shortcuts.startCapture,
+    settings.shortcuts.startRegionRecord,
+    showToast,
+  ]);
+
   // 绘制桌面底图画布：
   // - 桌面端 main 设置窗：完全跳过挂载与绘制循环（0 CPU / 低内存常驻托盘）
   // - 桌面端 capture-overlay 覆盖层：仅在收到屏幕快照帧或尺寸变化时单次绘制，不跑定时器
@@ -328,45 +348,95 @@ export default function App() {
   // Tauri 桌面端暖覆盖层窗口 (?overlay=1 / label=capture-overlay) 接收预抓取的全屏快照与高分屏窗口列表
   useEffect(() => {
     if (!isDesktopRuntime || !isOverlayWindow) return;
+    let loading = false;
 
     const loadPrepared = async (fallbackIntent: 'capture' | 'record' = 'capture') => {
-      setSettings(loadPersistedSettings());
-      const prepared = await captureBridge.consumePreparedOverlay();
-      if (!prepared) return;
+      if (loading) return;
+      loading = true;
+      try {
+        setSettings(loadPersistedSettings());
+        const prepared = await captureBridge.consumePreparedOverlay();
+        if (!prepared) return;
 
-      const originX = prepared.frame.originX ?? 0;
-      const originY = prepared.frame.originY ?? 0;
-      const effectiveScale =
-        prepared.frame.width > 0 && window.innerWidth > 0
+        const originX = prepared.frame.originX ?? 0;
+        const originY = prepared.frame.originY ?? 0;
+        const dpr = window.devicePixelRatio || 1;
+        const viewportMatchesFrame =
+          prepared.frame.width > 0 &&
+          window.innerWidth > 0 &&
+          Math.abs(window.innerWidth * dpr - prepared.frame.width) <= 64;
+        const effectiveScale = viewportMatchesFrame
           ? prepared.frame.width / window.innerWidth
-          : prepared.frame.scaleFactor || window.devicePixelRatio || 1;
+          : prepared.frame.scaleFactor || dpr || 1;
 
-      overlayDisplayMetaRef.current = {
-        originX,
-        originY,
-        scaleFactor: effectiveScale,
-      };
+        overlayDisplayMetaRef.current = {
+          originX,
+          originY,
+          scaleFactor: effectiveScale,
+        };
 
-      const logicalWindows = normalizeWindowsToLogical(
-        prepared.windows,
-        originX,
-        originY,
-        effectiveScale
-      );
+        const logicalWindows = normalizeWindowsToLogical(
+          prepared.windows,
+          originX,
+          originY,
+          effectiveScale
+        );
 
-      const img = new Image();
-      img.onload = () => {
-        setCustomScreenFrame(img);
-        setCapturableWindows(logicalWindows);
-        setCaptureOverlayState({
-          open: true,
-          intent: prepared.intent === 'record' ? 'record' : fallbackIntent,
-        });
-      };
-      img.src = prepared.frame.dataUrl;
+        const img = new Image();
+        img.onload = () => {
+          const canvas = desktopCanvasRef.current;
+          if (canvas) {
+            const curDpr = window.devicePixelRatio || 1;
+            const vw = window.innerWidth;
+            const vh = window.innerHeight;
+            canvas.width = Math.max(1, Math.round(vw * curDpr));
+            canvas.height = Math.max(1, Math.round(vh * curDpr));
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            if (ctx) {
+              ctx.save();
+              ctx.scale(curDpr, curDpr);
+              ctx.clearRect(0, 0, vw, vh);
+              ctx.drawImage(img, 0, 0, vw, vh);
+              ctx.restore();
+            }
+          }
+          setCustomScreenFrame(img);
+          setCapturableWindows(logicalWindows);
+          setCaptureOverlayState({
+            open: true,
+            intent: prepared.intent === 'record' ? 'record' : fallbackIntent,
+          });
+          // 等首帧快照完整绘制到 Canvas 后再通知原生窗口无动画瞬时显形，彻底杜绝打开选区时的画面跳动/闪烁
+          window.requestAnimationFrame(() => {
+            void captureBridge.presentPreparedOverlay();
+          });
+        };
+        img.src = prepared.frame.dataUrl;
+      } finally {
+        loading = false;
+      }
+    };
+
+    const onDomActivate = (ev: Event) => {
+      const detail = (ev as CustomEvent<string>).detail;
+      void loadPrepared(detail === 'record' ? 'record' : 'capture');
+    };
+
+    const onWakeFocus = () => {
+      void loadPrepared('capture');
+    };
+
+    const onWakeVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void loadPrepared('capture');
+      }
     };
 
     void loadPrepared('capture');
+    window.addEventListener('snaplite:overlay-activate', onDomActivate);
+    window.addEventListener('focus', onWakeFocus);
+    document.addEventListener('visibilitychange', onWakeVisibility);
+
     let unlisten: (() => void) | null = null;
     void listenTauriEvent<string>('snaplite://overlay-activate', (intent) => {
       void loadPrepared(intent === 'record' ? 'record' : 'capture');
@@ -375,9 +445,20 @@ export default function App() {
     });
 
     return () => {
+      window.removeEventListener('snaplite:overlay-activate', onDomActivate);
+      window.removeEventListener('focus', onWakeFocus);
+      document.removeEventListener('visibilitychange', onWakeVisibility);
       unlisten?.();
     };
   }, [isDesktopRuntime, isOverlayWindow]);
+
+  // 平滑无抖动退出选区：桌面覆盖层先隐藏原生窗口，再卸载 React 覆盖层 DOM，彻底消除退出时的白闪/震动感
+  const closeCaptureOverlayCleanly = useCallback(async () => {
+    if (isOverlayWindow) {
+      await captureBridge.hideCaptureOverlay();
+    }
+    setCaptureOverlayState({ open: false, intent: 'capture' });
+  }, [isOverlayWindow]);
 
   // 创建屏幕贴图（Pin）
   const createPinFromDataUrl = useCallback(
@@ -393,6 +474,12 @@ export default function App() {
         height: nativePinRect.height,
         seq,
       });
+
+      if (isOverlayWindow) {
+        await captureBridge.hideCaptureOverlay();
+      }
+      setCaptureOverlayState({ open: false, intent: 'capture' });
+
       const { pinId } = await captureBridge.pinImage({
         dataUrl,
         rect: nativePinRect,
@@ -418,15 +505,11 @@ export default function App() {
         title,
       };
 
-      // 桌面端已由 Rust 创建真正的 Win32 Layered 位图置顶窗，无需再渲染 WebView 内 DOM 贴图
+      // 桌面端已由 Rust 创建真正的 Win32 Layered 位图置顶窗（支持四边四角拖拽缩放），无需再渲染 WebView 内 DOM 贴图
       if (!isDesktopRuntime) {
         setPins((prev) => [...prev, newPin]);
       }
       setPinsHidden(false);
-      setCaptureOverlayState({ open: false, intent: 'capture' });
-      if (isOverlayWindow) {
-        void captureBridge.hideCaptureOverlay();
-      }
 
       if (addToHistory) {
         const bytes = dataUrlToUint8Array(dataUrl);
@@ -443,7 +526,7 @@ export default function App() {
           previewUrl: dataUrl,
         });
       }
-      showToast('已贴到屏幕（滚轮缩放 · Ctrl+滚轮调透明度 · 右键菜单）');
+      showToast('已贴到屏幕（拖拽四周边缘缩放 · 滚轮微调 · 右键菜单）');
     },
     [settings.namingTemplate, isDesktopRuntime, isOverlayWindow, appendHistory, showToast]
   );
@@ -474,17 +557,14 @@ export default function App() {
         previewUrl: dataUrl,
       });
 
-      setCaptureOverlayState({ open: false, intent: 'capture' });
-      if (isOverlayWindow) {
-        void captureBridge.hideCaptureOverlay();
-      }
+      await closeCaptureOverlayCleanly();
       showToast(
         copied
           ? `截图已复制到剪贴板 (${rect.width} × ${rect.height})`
           : `截图已归档至历史记录 (${rect.width} × ${rect.height})`
       );
     },
-    [settings.namingTemplate, isOverlayWindow, appendHistory, showToast]
+    [settings.namingTemplate, appendHistory, closeCaptureOverlayCleanly, showToast]
   );
 
   // 保存截图文件
@@ -519,17 +599,20 @@ export default function App() {
           previewUrl: dataUrl,
           filePath: res.path,
         });
-        setCaptureOverlayState({ open: false, intent: 'capture' });
-        if (isOverlayWindow) {
-          void captureBridge.hideCaptureOverlay();
-        }
+        await closeCaptureOverlayCleanly();
         showToast(`已保存图片 ${res.path ?? defaultName}`);
       }
     },
-    [settings.namingTemplate, settings.imageFormat, isOverlayWindow, appendHistory, showToast]
+    [
+      settings.namingTemplate,
+      settings.imageFormat,
+      appendHistory,
+      closeCaptureOverlayCleanly,
+      showToast,
+    ]
   );
 
-  // 进入选框录制准备态（支持在悬浮胶囊调整 GIF 帧率/缩放或直接倒计时开录）
+  // 进入选框录制准备态（极简静默录制条，支持零 UI 纯静默录制或选区外可点击迷你停止胶囊）
   const handleEnterRegionRecording = useCallback(
     (mode: RecordingFormat, rect: CaptureRect) => {
       setCaptureOverlayState({ open: false, intent: 'capture' });
@@ -540,15 +623,37 @@ export default function App() {
         countdownLeft: settings.countdownSeconds,
         sessionId: null,
         elapsedMs: 0,
-        estimatedBytes: 0,
         fps: mode === 'gif' ? settings.gifDefaultFps : settings.mp4Fps,
         gifScale: settings.gifDefaultScale,
         showCursor: settings.recordShowCursor,
         recordAudio: mode === 'mp4' ? settings.recordSystemAudio : false,
+        silentHidden: false,
       });
     },
     [settings]
   );
+
+  const computePhysicalRecordingPillRect = useCallback((targetRect: CaptureRect) => {
+    const meta = overlayDisplayMetaRef.current;
+    const logicalPillPos = computeInitialRecordingPillPosition(
+      targetRect,
+      MINI_RECORDING_PILL_WIDTH,
+      MINI_RECORDING_PILL_HEIGHT,
+      window.innerWidth,
+      window.innerHeight
+    );
+    return logicalToPhysicalRect(
+      {
+        x: logicalPillPos.x,
+        y: logicalPillPos.y,
+        width: MINI_RECORDING_PILL_WIDTH,
+        height: MINI_RECORDING_PILL_HEIGHT,
+      },
+      meta.originX,
+      meta.originY,
+      meta.scaleFactor
+    );
+  }, []);
 
   const launchRecordingSession = useCallback(
     async (stateSnapshot: ActiveRecordingState) => {
@@ -561,10 +666,18 @@ export default function App() {
             meta.scaleFactor
           )
         : stateSnapshot.rect;
+
       if (isOverlayWindow) {
-        // 录制进行中开启覆盖层鼠标穿透，确保用户可正常点击操作选框下方的真实窗口
-        void captureBridge.setOverlayClickThrough(true);
+        // 录制开始前先将覆盖层收缩为选区外 244x40 可点击停止小胶囊（或纯静默隐藏），
+        // 既保证停止按钮 100% 可点击，又让录制区域完全无遮挡、不被 BitBlt 录进画面
+        const physicalPillRect = computePhysicalRecordingPillRect(stateSnapshot.rect);
+        await captureBridge.setOverlayRecordingPillMode({
+          active: true,
+          pillRect: physicalPillRect,
+          silentHidden: stateSnapshot.silentHidden,
+        });
       }
+
       const { sessionId } = await captureBridge.startRecording({
         mode: stateSnapshot.mode,
         rect: nativeRecordRect,
@@ -581,13 +694,52 @@ export default function App() {
               phase: 'recording',
               sessionId,
               elapsedMs: 0,
-              estimatedBytes: 0,
             }
           : null
       );
+      if (stateSnapshot.silentHidden && !isDesktopRuntime) {
+        showToast(`已进入静默录制，随时按 ${settings.shortcuts.startRegionRecord} 结束录制`);
+      }
     },
-    [isOverlayWindow, settings.defaultSaveDir]
+    [
+      isOverlayWindow,
+      isDesktopRuntime,
+      computePhysicalRecordingPillRect,
+      settings.defaultSaveDir,
+      settings.shortcuts.startRegionRecord,
+      showToast,
+    ]
   );
+
+  const handleToggleSilentHidden = useCallback(() => {
+    if (!recordingState) return;
+    const nextSilent = !recordingState.silentHidden;
+    setRecordingState((prev) => (prev ? { ...prev, silentHidden: nextSilent } : null));
+    if (
+      isOverlayWindow &&
+      (recordingState.phase === 'recording' || recordingState.phase === 'paused')
+    ) {
+      const physicalPillRect = computePhysicalRecordingPillRect(recordingState.rect);
+      void captureBridge.setOverlayRecordingPillMode({
+        active: true,
+        pillRect: physicalPillRect,
+        silentHidden: nextSilent,
+      });
+    }
+    if (nextSilent && !isOverlayWindow) {
+      showToast(
+        recordingState.phase === 'recording'
+          ? `已切换为静默无打扰录制，按 ${settings.shortcuts.startRegionRecord} 结束录制`
+          : `已开启纯静默模式，开录后按 ${settings.shortcuts.startRegionRecord} 即可停止`
+      );
+    }
+  }, [
+    recordingState,
+    isOverlayWindow,
+    computePhysicalRecordingPillRect,
+    settings.shortcuts.startRegionRecord,
+    showToast,
+  ]);
 
   const handleStartRecordingClick = useCallback(() => {
     if (!recordingState) return;
@@ -619,85 +771,103 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [recordingState, launchRecordingSession]);
 
-  // 录制中实时刷新计时器与流式体积预估
+  // 录制中实时刷新极简计时器
   useEffect(() => {
     if (!recordingState || recordingState.phase !== 'recording' || !recordingState.sessionId) {
       return;
     }
-    const sid = recordingState.sessionId;
     const tick = window.setInterval(() => {
       setRecordingState((prev) => {
         if (!prev || prev.phase !== 'recording') return prev;
         return {
           ...prev,
           elapsedMs: prev.elapsedMs + 250,
-          estimatedBytes: getWebSessionEstimatedBytes(sid),
         };
       });
     }, 250);
     return () => window.clearInterval(tick);
   }, [recordingState?.phase, recordingState?.sessionId]);
 
-  const handlePauseRecording = useCallback(async () => {
-    if (!recordingState?.sessionId) return;
-    await captureBridge.pauseRecording(recordingState.sessionId);
-    setRecordingState((prev) => (prev ? { ...prev, phase: 'paused' } : null));
-  }, [recordingState]);
-
-  const handleResumeRecording = useCallback(async () => {
-    if (!recordingState?.sessionId) return;
-    await captureBridge.resumeRecording(recordingState.sessionId);
-    setRecordingState((prev) => (prev ? { ...prev, phase: 'recording' } : null));
-  }, [recordingState]);
-
+  const stoppingRecordingRef = useRef(false);
   const handleStopRecording = useCallback(async () => {
-    if (!recordingState?.sessionId) return;
+    if (!recordingState?.sessionId || stoppingRecordingRef.current) return;
+    stoppingRecordingRef.current = true;
     const current = recordingState;
     setRecordingState(null);
-    if (isOverlayWindow) {
-      void captureBridge.setOverlayClickThrough(false);
+    try {
+      const summary = await captureBridge.stopRecording(current.sessionId!);
+      if (isOverlayWindow) {
+        await captureBridge.setOverlayRecordingPillMode({ active: false });
+      }
+      const width = summary.width ?? current.rect.width;
+      const height = summary.height ?? current.rect.height;
+      const seq = seqCounterRef.current++;
+      const title = formatFileNameFromTemplate(settings.namingTemplate, {
+        type: summary.format === 'gif' ? 'GIF' : 'MP4',
+        width,
+        height,
+        seq,
+      });
+
+      const fullResult: RecordingResult = {
+        sessionId: current.sessionId!,
+        filePath: summary.filePath,
+        durationMs: summary.durationMs,
+        sizeBytes: summary.sizeBytes,
+        format: summary.format,
+        width,
+        height,
+        previewUrl: summary.previewUrl,
+        thumbnailUrl: summary.thumbnailUrl,
+        bytes: summary.bytes,
+        mimeType: summary.mimeType,
+      };
+
+      setRecordingResult(fullResult);
+      appendHistory({
+        id: `hist_${Date.now()}_${seq}`,
+        kind: summary.format,
+        title,
+        ext: summary.format,
+        width,
+        height,
+        sizeBytes: summary.sizeBytes,
+        durationMs: summary.durationMs,
+        createdAt: Date.now(),
+        thumbnailUrl: summary.thumbnailUrl ?? '',
+        previewUrl: summary.previewUrl ?? '',
+        filePath: summary.filePath,
+      });
+    } finally {
+      stoppingRecordingRef.current = false;
     }
-    const summary = await captureBridge.stopRecording(current.sessionId!);
-    const width = summary.width ?? current.rect.width;
-    const height = summary.height ?? current.rect.height;
-    const seq = seqCounterRef.current++;
-    const title = formatFileNameFromTemplate(settings.namingTemplate, {
-      type: summary.format === 'gif' ? 'GIF' : 'MP4',
-      width,
-      height,
-      seq,
-    });
-
-    const fullResult: RecordingResult = {
-      sessionId: current.sessionId!,
-      filePath: summary.filePath,
-      durationMs: summary.durationMs,
-      sizeBytes: summary.sizeBytes,
-      format: summary.format,
-      width,
-      height,
-      previewUrl: summary.previewUrl,
-      thumbnailUrl: summary.thumbnailUrl,
-      bytes: summary.bytes,
-      mimeType: summary.mimeType,
-    };
-
-    setRecordingResult(fullResult);
-    appendHistory({
-      id: `hist_${Date.now()}_${seq}`,
-      kind: summary.format,
-      title,
-      ext: summary.format,
-      width,
-      height,
-      sizeBytes: summary.sizeBytes,
-      durationMs: summary.durationMs,
-      createdAt: Date.now(),
-      thumbnailUrl: summary.thumbnailUrl ?? '',
-      previewUrl: summary.previewUrl ?? '',
-      filePath: summary.filePath,
-    });
   }, [recordingState, isOverlayWindow, settings.namingTemplate, appendHistory]);
+
+  // 监听原生全局录制热键（默认 F2）与托盘左键单击发来的停止录制信号
+  const stopRecordingHandlerRef = useRef(handleStopRecording);
+  useEffect(() => {
+    stopRecordingHandlerRef.current = handleStopRecording;
+  }, [handleStopRecording]);
+
+  useEffect(() => {
+    if (!isDesktopRuntime) return;
+    const onDomStop = () => {
+      void stopRecordingHandlerRef.current();
+    };
+    window.addEventListener('snaplite:stop-recording', onDomStop);
+
+    let unlisten: (() => void) | null = null;
+    void listenTauriEvent('snaplite://stop-recording', () => {
+      void stopRecordingHandlerRef.current();
+    }).then((fn) => {
+      unlisten = fn;
+    });
+
+    return () => {
+      window.removeEventListener('snaplite:stop-recording', onDomStop);
+      unlisten?.();
+    };
+  }, [isDesktopRuntime]);
 
   const handleDiscardRecording = useCallback(async () => {
     if (recordingState?.sessionId) {
@@ -709,8 +879,8 @@ export default function App() {
     }
     setRecordingState(null);
     if (isOverlayWindow) {
-      void captureBridge.setOverlayClickThrough(false);
-      void captureBridge.hideCaptureOverlay();
+      await captureBridge.setOverlayRecordingPillMode({ active: false });
+      await captureBridge.hideCaptureOverlay();
     }
     showToast('已放弃本次选框录制');
   }, [recordingState, isOverlayWindow, showToast]);
@@ -752,10 +922,13 @@ export default function App() {
     };
   }, [isDesktopRuntime, isOverlayWindow, createPinFromDataUrl, showToast]);
 
-  // Web 预览模式全局键盘快捷键监听（桌面端已由 Rust tauri-plugin-global-shortcut 系统级接管）
+  // Web 预览模式全局键盘快捷键监听（桌面端已由 Rust 系统级热键与低级钩子接管）
   useEffect(() => {
     if (isDesktopRuntime) return;
     const onGlobalKeyDown = (e: KeyboardEvent) => {
+      // 在设置页录制新快捷键及结束后的冷却窗口内，绝对禁止触发截图或录制
+      if (isShortcutCaptureGuardActive()) return;
+
       const target = e.target as HTMLElement | null;
       const inEditable =
         target &&
@@ -763,7 +936,19 @@ export default function App() {
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
           target.isContentEditable);
-      if (inEditable || captureOverlayState.open) return;
+      if (inEditable) return;
+
+      // 正在录制中再次按下录制热键（默认 F2）：直接停止并完成录制（支持零 UI 静默录制快捷键结束）
+      if (
+        recordingState?.sessionId &&
+        matchesShortcut(e, settings.shortcuts.startRegionRecord)
+      ) {
+        e.preventDefault();
+        void handleStopRecording();
+        return;
+      }
+
+      if (captureOverlayState.open || recordingState) return;
 
       if (matchesShortcut(e, settings.shortcuts.startCapture)) {
         e.preventDefault();
@@ -816,7 +1001,10 @@ export default function App() {
     window.addEventListener('keydown', onGlobalKeyDown);
     return () => window.removeEventListener('keydown', onGlobalKeyDown);
   }, [
+    isDesktopRuntime,
     captureOverlayState.open,
+    recordingState,
+    handleStopRecording,
     settings.shortcuts,
     openCaptureOverlay,
     history,
@@ -1201,10 +1389,7 @@ export default function App() {
           settings={settings}
           initialIntent={captureOverlayState.intent}
           onCancel={() => {
-            setCaptureOverlayState({ open: false, intent: 'capture' });
-            if (isOverlayWindow) {
-              void captureBridge.hideCaptureOverlay();
-            }
+            void closeCaptureOverlayCleanly();
           }}
           onCopyAndClose={(url, rect) => void handleCopyAndClose(url, rect)}
           onSaveImage={(url, rect) => void handleSaveCaptureImage(url, rect)}
@@ -1214,7 +1399,7 @@ export default function App() {
         />
       )}
 
-      {/* 5. 选框录制（MP4 / GIF）点击穿透细边框 + 可拖动悬浮控制胶囊 */}
+      {/* 5. 选框录制（MP4 / GIF）极简静默控制条（支持零 UI 纯静默录制与 F2 快捷键停止） */}
       {recordingState && (
         <RecordingOverlay
           mode={recordingState.mode}
@@ -1222,11 +1407,13 @@ export default function App() {
           phase={recordingState.phase}
           countdownLeft={recordingState.countdownLeft}
           elapsedMs={recordingState.elapsedMs}
-          estimatedBytes={recordingState.estimatedBytes}
           fps={recordingState.fps}
           gifScale={recordingState.gifScale}
           showCursor={recordingState.showCursor}
           recordAudio={recordingState.recordAudio}
+          silentHidden={recordingState.silentHidden}
+          stopShortcutLabel={settings.shortcuts.startRegionRecord}
+          isDesktopOverlay={isOverlayWindow}
           onChangeMode={(mode) =>
             setRecordingState((prev) =>
               prev
@@ -1254,9 +1441,8 @@ export default function App() {
               prev ? { ...prev, recordAudio: !prev.recordAudio } : null
             )
           }
+          onToggleSilentHidden={handleToggleSilentHidden}
           onStartNow={handleStartRecordingClick}
-          onPause={() => void handlePauseRecording()}
-          onResume={() => void handleResumeRecording()}
           onStop={() => void handleStopRecording()}
           onDiscard={() => void handleDiscardRecording()}
         />

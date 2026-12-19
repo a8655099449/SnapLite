@@ -14,6 +14,7 @@ pub type HINSTANCE = isize;
 pub type HANDLE = isize;
 pub type HMENU = isize;
 pub type HKEY = isize;
+pub type HHOOK = isize;
 pub type WPARAM = usize;
 pub type LPARAM = isize;
 pub type LRESULT = isize;
@@ -41,13 +42,21 @@ pub const CAPTUREBLT: DWORD = 0x40000000;
 pub const CURSOR_SHOWING: DWORD = 0x00000001;
 pub const DI_NORMAL: UINT = 0x0003;
 
+pub const DWMWA_TRANSITIONS_FORCEDISABLED: DWORD = 3;
 pub const DWMWA_EXTENDED_FRAME_BOUNDS: DWORD = 9;
 pub const DWMWA_CLOAKED: DWORD = 14;
+pub const DWMWA_WINDOW_CORNER_PREFERENCE: DWORD = 33;
+pub const DWMWCP_ROUND: DWORD = 2;
 
 pub const GMEM_MOVEABLE: UINT = 0x0002;
 pub const CF_DIB: UINT = 8;
 
 pub const CS_DBLCLKS: UINT = 0x0008;
+pub const IDC_ARROW_ID: usize = 32512;
+pub const IDC_SIZENWSE_ID: usize = 32642;
+pub const IDC_SIZENESW_ID: usize = 32643;
+pub const IDC_SIZEWE_ID: usize = 32644;
+pub const IDC_SIZENS_ID: usize = 32645;
 pub const IDC_SIZEALL_ID: usize = 32646;
 
 pub const WS_POPUP: DWORD = 0x80000000;
@@ -56,30 +65,67 @@ pub const WS_EX_TOPMOST: DWORD = 0x00000008;
 pub const WS_EX_TRANSPARENT: DWORD = 0x00000020;
 pub const WS_EX_TOOLWINDOW: DWORD = 0x00000080;
 pub const WS_EX_LAYERED: DWORD = 0x00080000;
+pub const WS_EX_NOACTIVATE: DWORD = 0x08000000;
 
 pub const GWL_EXSTYLE: i32 = -20;
 pub const SW_HIDE: i32 = 0;
 pub const SW_SHOWNOACTIVATE: i32 = 4;
+pub const SW_SHOW: i32 = 5;
+pub const SW_RESTORE: i32 = 9;
+pub const HWND_TOPMOST: HWND = -1;
+pub const SWP_NOZORDER: UINT = 0x0004;
+pub const SWP_NOACTIVATE: UINT = 0x0010;
+pub const SWP_SHOWWINDOW: UINT = 0x0040;
+pub const SPI_GETWORKAREA: UINT = 0x0030;
+pub const KEYEVENTF_KEYUP: DWORD = 0x0002;
 
 pub const ULW_ALPHA: DWORD = 0x00000002;
 pub const AC_SRC_OVER: BYTE = 0x00;
 pub const AC_SRC_ALPHA: BYTE = 0x01;
 
+pub const WH_KEYBOARD_LL: i32 = 13;
+pub const LLKHF_INJECTED: DWORD = 0x00000010;
+pub const LLKHF_ALTDOWN: DWORD = 0x00000020;
+
 pub const WM_DESTROY: UINT = 0x0002;
+pub const WM_PAINT: UINT = 0x000F;
 pub const WM_CLOSE: UINT = 0x0010;
+pub const WM_SETCURSOR: UINT = 0x0020;
 pub const WM_KEYDOWN: UINT = 0x0100;
+pub const WM_KEYUP: UINT = 0x0101;
+pub const WM_SYSKEYDOWN: UINT = 0x0104;
+pub const WM_SYSKEYUP: UINT = 0x0105;
+pub const WM_TIMER: UINT = 0x0113;
 pub const WM_NCLBUTTONDOWN: UINT = 0x00A1;
+pub const WM_MOUSEMOVE: UINT = 0x0200;
 pub const WM_LBUTTONDOWN: UINT = 0x0201;
+pub const WM_LBUTTONUP: UINT = 0x0202;
 pub const WM_LBUTTONDBLCLK: UINT = 0x0203;
+pub const WM_RBUTTONDOWN: UINT = 0x0204;
 pub const WM_RBUTTONUP: UINT = 0x0205;
 pub const WM_MOUSEWHEEL: UINT = 0x020A;
+pub const WM_CAPTURECHANGED: UINT = 0x0215;
 pub const WM_APP: UINT = 0x8000;
 pub const WM_PIN_SYNC: UINT = WM_APP + 1;
 pub const WM_PIN_VISIBILITY: UINT = WM_APP + 2;
 
+pub const HTCLIENT: isize = 1;
 pub const HTCAPTION: WPARAM = 2;
+
+pub const TRANSPARENT_BK: i32 = 1;
+pub const DEFAULT_CHARSET: DWORD = 1;
+pub const CLEARTYPE_QUALITY: DWORD = 5;
+pub const DT_LEFT: UINT = 0x0000;
+pub const DT_VCENTER: UINT = 0x0004;
+pub const DT_SINGLELINE: UINT = 0x0020;
+pub const DT_NOPREFIX: UINT = 0x0800;
+pub const DT_END_ELLIPSIS: UINT = 0x8000;
 pub const VK_ESCAPE: WPARAM = 0x1B;
+pub const VK_SHIFT: i32 = 0x10;
 pub const VK_CONTROL: i32 = 0x11;
+pub const VK_MENU: i32 = 0x12;
+pub const VK_LWIN: i32 = 0x5B;
+pub const VK_RWIN: i32 = 0x5C;
 
 pub const MF_STRING: UINT = 0x00000000;
 pub const MF_CHECKED: UINT = 0x00000008;
@@ -169,8 +215,29 @@ pub struct CURSORINFO {
     pub ptScreenPos: POINT,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct KBDLLHOOKSTRUCT {
+    pub vkCode: DWORD,
+    pub scanCode: DWORD,
+    pub flags: DWORD,
+    pub time: DWORD,
+    pub dwExtraInfo: usize,
+}
+
+#[repr(C)]
+pub struct PAINTSTRUCT {
+    pub hdc: HDC,
+    pub fErase: BOOL,
+    pub rcPaint: RECT,
+    pub fRestore: BOOL,
+    pub fIncUpdate: BOOL,
+    pub rgbReserved: [BYTE; 32],
+}
+
 pub type WNDPROC = Option<unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT>;
 pub type WNDENUMPROC = Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>;
+pub type HOOKPROC = Option<unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT>;
 
 #[repr(C)]
 pub struct WNDCLASSEXW {
@@ -207,7 +274,22 @@ extern "system" {
     pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
     pub fn GetCursorInfo(pci: *mut CURSORINFO) -> BOOL;
     pub fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
+    pub fn GetForegroundWindow() -> HWND;
     pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
+    pub fn BringWindowToTop(hWnd: HWND) -> BOOL;
+    pub fn SetActiveWindow(hWnd: HWND) -> HWND;
+    pub fn SetFocus(hWnd: HWND) -> HWND;
+    pub fn SetWindowPos(
+        hWnd: HWND,
+        hWndInsertAfter: HWND,
+        X: i32,
+        Y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: UINT,
+    ) -> BOOL;
+    pub fn AttachThreadInput(idAttach: DWORD, idAttachTo: DWORD, fAttach: BOOL) -> BOOL;
+    pub fn keybd_event(bVk: BYTE, bScan: BYTE, dwFlags: DWORD, dwExtraInfo: usize);
     pub fn DrawIconEx(
         hdc: HDC,
         xLeft: i32,
@@ -256,6 +338,31 @@ extern "system" {
     pub fn DestroyMenu(hMenu: HMENU) -> BOOL;
 
     pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
+    pub fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
+    pub fn SetCapture(hWnd: HWND) -> HWND;
+    pub fn SystemParametersInfoW(
+        uiAction: UINT,
+        uiParam: UINT,
+        pvParam: *mut c_void,
+        fWinIni: UINT,
+    ) -> BOOL;
+    pub fn SetTimer(
+        hWnd: HWND,
+        nIDEvent: usize,
+        uElapse: UINT,
+        lpTimerFunc: *const c_void,
+    ) -> usize;
+    pub fn KillTimer(hWnd: HWND, uIDEvent: usize) -> BOOL;
+    pub fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
+    pub fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> BOOL;
+    pub fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+    pub fn DrawTextW(
+        hDC: HDC,
+        lpchText: *const u16,
+        cchText: i32,
+        lprc: *mut RECT,
+        format: UINT,
+    ) -> i32;
     pub fn RegisterClassExW(Arg1: *const WNDCLASSEXW) -> ATOM;
     pub fn CreateWindowExW(
         dwExStyle: DWORD,
@@ -294,6 +401,15 @@ extern "system" {
     pub fn ReleaseCapture() -> BOOL;
     pub fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub fn GetKeyState(nVirtKey: i32) -> i16;
+    pub fn GetAsyncKeyState(vKey: i32) -> i16;
+    pub fn SetWindowsHookExW(
+        idHook: i32,
+        lpfn: HOOKPROC,
+        hmod: HINSTANCE,
+        dwThreadId: DWORD,
+    ) -> HHOOK;
+    pub fn CallNextHookEx(hhk: HHOOK, nCode: i32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    pub fn UnhookWindowsHookEx(hhk: HHOOK) -> BOOL;
 
     #[cfg(target_pointer_width = "64")]
     pub fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
@@ -321,6 +437,25 @@ extern "system" {
     ) -> HBITMAP;
     pub fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
     pub fn DeleteObject(ho: HGDIOBJ) -> BOOL;
+    pub fn CreateSolidBrush(color: DWORD) -> HBRUSH;
+    pub fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+    pub fn SetTextColor(hdc: HDC, color: DWORD) -> DWORD;
+    pub fn CreateFontW(
+        cHeight: i32,
+        cWidth: i32,
+        cEscapement: i32,
+        cOrientation: i32,
+        cWeight: i32,
+        bItalic: DWORD,
+        bUnderline: DWORD,
+        bStrikeOut: DWORD,
+        iCharSet: DWORD,
+        iOutPrecision: DWORD,
+        iClipPrecision: DWORD,
+        iQuality: DWORD,
+        iPitchAndFamily: DWORD,
+        pszFaceName: *const u16,
+    ) -> HGDIOBJ;
     pub fn BitBlt(
         hdc: HDC,
         x: i32,
@@ -342,12 +477,19 @@ extern "system" {
         pvAttribute: *mut c_void,
         cbAttribute: DWORD,
     ) -> HRESULT;
+    pub fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dwAttribute: DWORD,
+        pvAttribute: *const c_void,
+        cbAttribute: DWORD,
+    ) -> HRESULT;
 }
 
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
     pub fn GetCurrentProcessId() -> DWORD;
+    pub fn GetCurrentThreadId() -> DWORD;
     pub fn GlobalAlloc(uFlags: UINT, dwBytes: usize) -> HGLOBAL;
     pub fn GlobalLock(hMem: HGLOBAL) -> *mut c_void;
     pub fn GlobalUnlock(hMem: HGLOBAL) -> BOOL;

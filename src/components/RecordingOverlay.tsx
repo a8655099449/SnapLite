@@ -1,18 +1,43 @@
 import React, { useEffect, useState } from 'react';
 import {
+  EyeOff,
   GripVertical,
   Mic,
   MicOff,
   MousePointer,
-  Pause,
   Play,
   Square,
-  Trash2,
+  X,
 } from 'lucide-react';
 import type { CaptureRect, RecordingFormat } from '../types/snaplite';
-import { formatBytes, formatDurationMs } from '../utils/naming';
+import { formatDurationMs } from '../utils/naming';
 
 export type RecordingLifecyclePhase = 'ready' | 'countdown' | 'recording' | 'paused';
+
+export const MINI_RECORDING_PILL_WIDTH = 244;
+export const MINI_RECORDING_PILL_HEIGHT = 40;
+
+export function computeInitialRecordingPillPosition(
+  rect: CaptureRect,
+  pillWidth: number,
+  pillHeight: number,
+  viewportWidth: number,
+  viewportHeight: number
+): { x: number; y: number } {
+  const preferredX = Math.max(
+    12,
+    Math.min(rect.x + rect.width - pillWidth, viewportWidth - pillWidth - 12)
+  );
+  const belowY = rect.y + rect.height + 10;
+  const aboveY = rect.y - pillHeight - 10;
+  const preferredY =
+    belowY + pillHeight + 8 <= viewportHeight
+      ? belowY
+      : aboveY >= 8
+        ? aboveY
+        : Math.max(12, viewportHeight - pillHeight - 14);
+  return { x: Math.round(preferredX), y: Math.round(preferredY) };
+}
 
 interface RecordingOverlayProps {
   mode: RecordingFormat;
@@ -20,19 +45,20 @@ interface RecordingOverlayProps {
   phase: RecordingLifecyclePhase;
   countdownLeft: number;
   elapsedMs: number;
-  estimatedBytes: number;
   fps: number;
   gifScale: 1 | 0.75 | 0.5;
   showCursor: boolean;
   recordAudio: boolean;
+  silentHidden: boolean;
+  stopShortcutLabel: string;
+  isDesktopOverlay?: boolean;
   onChangeMode: (mode: RecordingFormat) => void;
   onChangeFps: (fps: number) => void;
   onChangeGifScale: (scale: 1 | 0.75 | 0.5) => void;
   onToggleCursor: () => void;
   onToggleAudio: () => void;
+  onToggleSilentHidden: () => void;
   onStartNow: () => void;
-  onPause: () => void;
-  onResume: () => void;
   onStop: () => void;
   onDiscard: () => void;
 }
@@ -43,39 +69,34 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
   phase,
   countdownLeft,
   elapsedMs,
-  estimatedBytes,
   fps,
   gifScale,
   showCursor,
   recordAudio,
+  silentHidden,
+  stopShortcutLabel,
+  isDesktopOverlay = false,
   onChangeMode,
   onChangeFps,
   onChangeGifScale,
   onToggleCursor,
   onToggleAudio,
+  onToggleSilentHidden,
   onStartNow,
-  onPause,
-  onResume,
   onStop,
   onDiscard,
 }) => {
-  // 默认将悬浮录制控制胶囊放在选区外部下方或上方，絕不遮挡选区内容，且支持自由拖动
-  const [capsulePos, setCapsulePos] = useState(() => {
-    const capsuleW = 540;
-    const preferredX = Math.max(
-      12,
-      Math.min(rect.x + rect.width - capsuleW, window.innerWidth - capsuleW - 12)
-    );
-    const belowY = rect.y + rect.height + 12;
-    const aboveY = rect.y - 58;
-    const preferredY =
-      belowY + 52 < window.innerHeight
-        ? belowY
-        : aboveY >= 12
-          ? aboveY
-          : Math.max(12, window.innerHeight - 66);
-    return { x: preferredX, y: preferredY };
-  });
+  const isStarted = phase === 'recording' || phase === 'paused';
+
+  const [capsulePos, setCapsulePos] = useState(() =>
+    computeInitialRecordingPillPosition(
+      rect,
+      isStarted ? MINI_RECORDING_PILL_WIDTH : 480,
+      MINI_RECORDING_PILL_HEIGHT,
+      window.innerWidth,
+      window.innerHeight
+    )
+  );
 
   const [dragStart, setDragStart] = useState<{
     mx: number;
@@ -85,15 +106,15 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
   } | null>(null);
 
   useEffect(() => {
-    if (!dragStart) return;
+    if (!dragStart || isDesktopOverlay) return;
     const onMove = (e: MouseEvent) => {
       const nx = Math.max(
         8,
-        Math.min(window.innerWidth - 320, dragStart.ox + (e.clientX - dragStart.mx))
+        Math.min(window.innerWidth - MINI_RECORDING_PILL_WIDTH, dragStart.ox + (e.clientX - dragStart.mx))
       );
       const ny = Math.max(
         8,
-        Math.min(window.innerHeight - 54, dragStart.oy + (e.clientY - dragStart.my))
+        Math.min(window.innerHeight - MINI_RECORDING_PILL_HEIGHT - 4, dragStart.oy + (e.clientY - dragStart.my))
       );
       setCapsulePos({ x: nx, y: ny });
     };
@@ -104,56 +125,117 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, [dragStart]);
+  }, [dragStart, isDesktopOverlay]);
 
-  const isStarted = phase === 'recording' || phase === 'paused';
+  // 纯静默录制态：零屏幕选框与悬浮面板干扰（桌面端窗口已隐藏；Web 预览仅在右下托盘边保留极轻量可点击停止微标）
+  if (isStarted && silentHidden) {
+    if (isDesktopOverlay) {
+      return null;
+    }
+    return (
+      <div
+        role="region"
+        aria-label="静默录制状态微标"
+        data-testid="silent-recording-indicator"
+        className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-lg border border-slate-700/80 bg-slate-900/92 px-2.5 py-1.5 text-xs text-slate-200 shadow-lg backdrop-blur-md"
+      >
+        <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse" />
+        <span className="font-mono tabular-nums">{formatDurationMs(elapsedMs)}</span>
+        <button
+          type="button"
+          aria-label="停止并完成录制"
+          onClick={onStop}
+          className="rounded bg-rose-600 px-2 py-0.5 font-medium text-white hover:bg-rose-500"
+        >
+          停止 ({stopShortcutLabel})
+        </button>
+      </div>
+    );
+  }
+
+  // 桌面端已开录的迷你胶囊窗口模式：整个 244x40 小窗即停止胶囊本身，100% 可点击且不遮挡录制区域
+  if (isStarted && isDesktopOverlay) {
+    return (
+      <div
+        role="region"
+        aria-label="选框录制迷你停止条"
+        data-testid="recording-control-capsule"
+        className="flex h-screen w-screen select-none items-center justify-between gap-2 rounded-lg border border-slate-700/90 bg-slate-900/96 px-2.5 text-xs text-slate-100 shadow-xl"
+      >
+        <div className="flex items-center gap-1.5 font-mono tabular-nums">
+          <span className="h-2 w-2 shrink-0 rounded-full bg-rose-500 animate-pulse" />
+          <span className="font-semibold">{formatDurationMs(elapsedMs)}</span>
+          <span className="text-[10px] text-slate-400">{mode.toUpperCase()}</span>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            aria-label="停止并完成录制"
+            onClick={onStop}
+            className="flex h-6 items-center gap-1 rounded bg-rose-600 px-2.5 text-xs font-medium whitespace-nowrap text-white transition-colors hover:bg-rose-500"
+          >
+            <Square className="h-2.5 w-2.5 fill-current" />
+            <span>停止 ({stopShortcutLabel})</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label="隐藏控制条进入纯静默录制"
+            title={`隐藏控制条（随时按 ${stopShortcutLabel} 结束录制）`}
+            onClick={onToggleSilentHidden}
+            className="flex h-6 w-6 items-center justify-center rounded text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-100"
+          >
+            <EyeOff className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <>
-      {/* 仅保留可点击穿透的极细录制边框（pointer-events-none，零全屏 Canvas 性能开销） */}
+      {/* 选区预览细框：录制开始后仅保留极弱 1px 虚线无干扰提示，避免重度红框干扰视线 */}
       <div
         data-testid="recording-region-frame"
         style={{
-          left: rect.x - 2,
-          top: rect.y - 2,
-          width: rect.width + 4,
-          height: rect.height + 4,
+          left: rect.x - 1,
+          top: rect.y - 1,
+          width: rect.width + 2,
+          height: rect.height + 2,
         }}
-        className={`pointer-events-none fixed z-40 rounded-xs border-2 ${
-          phase === 'recording'
-            ? 'border-rose-500'
-            : phase === 'paused'
-              ? 'border-amber-400 border-dashed'
-              : 'border-sky-400'
+        className={`pointer-events-none fixed z-40 rounded-xs border ${
+          isStarted
+            ? 'border-dashed border-slate-400/45'
+            : 'border-sky-400'
         }`}
       >
-        {/* 选区左上角细尺寸提示 */}
-        <div className="absolute -top-6 left-0 rounded bg-slate-900/90 px-2 py-0.5 font-mono text-[11px] tabular-nums text-slate-200">
-          {mode.toUpperCase()} · {rect.width} × {rect.height}
-          {mode === 'gif' && gifScale !== 1
-            ? ` → ${Math.round(rect.width * gifScale)} × ${Math.round(rect.height * gifScale)}`
-            : ''}
-        </div>
+        {!isStarted && (
+          <div className="absolute -top-6 left-0 rounded bg-slate-900/90 px-2 py-0.5 font-mono text-[11px] tabular-nums text-slate-200">
+            {mode.toUpperCase()} · {rect.width} × {rect.height}
+            {mode === 'gif' && gifScale !== 1
+              ? ` → ${Math.round(rect.width * gifScale)} × ${Math.round(rect.height * gifScale)}`
+              : ''}
+          </div>
+        )}
 
-        {/* 倒计时中心半透明数字提示 */}
         {phase === 'countdown' && (
-          <div className="flex h-full w-full items-center justify-center bg-slate-950/25">
-            <div className="flex h-20 w-20 items-center justify-center rounded-2xl border border-slate-700 bg-slate-900/90 font-mono text-4xl font-bold tabular-nums text-white shadow-2xl">
+          <div className="flex h-full w-full items-center justify-center bg-slate-950/20">
+            <div className="flex h-16 w-16 items-center justify-center rounded-xl border border-slate-700 bg-slate-900/90 font-mono text-3xl font-bold tabular-nums text-white shadow-xl">
               {countdownLeft}
             </div>
           </div>
         )}
       </div>
 
-      {/* 可自由拖动悬浮控制胶囊 */}
+      {/* 极简悬浮控制条：录制开始后自动收敛为超紧凑迷你胶囊 */}
       <div
         role="region"
         aria-label="选框录制悬浮控制胶囊"
         data-testid="recording-control-capsule"
         style={{ left: capsulePos.x, top: capsulePos.y }}
-        className="fixed z-50 flex flex-wrap items-center gap-2 rounded-xl border border-slate-300/90 bg-white/95 px-3 py-2 text-xs text-slate-800 shadow-2xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/95 dark:text-slate-100"
+        className="fixed z-50 flex items-center gap-1.5 rounded-lg border border-slate-300/90 bg-white/95 px-2.5 py-1.5 text-xs text-slate-800 shadow-xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/95 dark:text-slate-100"
       >
-        {/* 拖拽手柄 */}
         <div
           aria-label="拖动录制控制条"
           onMouseDown={(e) => {
@@ -167,195 +249,162 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
           }}
           className="flex cursor-grab items-center text-slate-400 hover:text-slate-600 active:cursor-grabbing dark:hover:text-slate-200"
         >
-          <GripVertical className="h-4 w-4" />
+          <GripVertical className="h-3.5 w-3.5" />
         </div>
 
-        {/* 格式标识与切换（录制开始前可一键切换 MP4 / GIF） */}
         {!isStarted ? (
-          <div className="flex items-center rounded-md bg-slate-100 p-0.5 dark:bg-slate-800">
+          <>
+            <div className="flex items-center rounded bg-slate-100 p-0.5 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => onChangeMode('mp4')}
+                className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold transition-colors ${
+                  mode === 'mp4'
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
+                    : 'text-slate-500 hover:text-slate-900 dark:text-slate-400'
+                }`}
+              >
+                MP4
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeMode('gif')}
+                className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold transition-colors ${
+                  mode === 'gif'
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
+                    : 'text-slate-500 hover:text-slate-900 dark:text-slate-400'
+                }`}
+              >
+                GIF
+              </button>
+            </div>
+
+            {mode === 'gif' && (
+              <>
+                <select
+                  aria-label="GIF 录制帧率"
+                  value={fps}
+                  onChange={(e) => onChangeFps(Number(e.target.value))}
+                  className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                >
+                  <option value={10}>10fps</option>
+                  <option value={15}>15fps</option>
+                  <option value={20}>20fps</option>
+                </select>
+                <select
+                  aria-label="GIF 缩放比例"
+                  value={gifScale}
+                  onChange={(e) => onChangeGifScale(Number(e.target.value) as 1 | 0.75 | 0.5)}
+                  className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                >
+                  <option value={1}>100%</option>
+                  <option value={0.75}>75%</option>
+                  <option value={0.5}>50%</option>
+                </select>
+              </>
+            )}
+
             <button
               type="button"
-              onClick={() => onChangeMode('mp4')}
-              className={`rounded px-2 py-1 font-mono text-[11px] font-semibold transition-colors ${
-                mode === 'mp4'
-                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
-                  : 'text-slate-500 hover:text-slate-900 dark:text-slate-400'
+              aria-label="切换录制鼠标光标"
+              title={showCursor ? '录制光标：开启' : '录制光标：关闭'}
+              onClick={onToggleCursor}
+              className={`flex h-6 items-center gap-1 rounded px-1.5 text-[11px] whitespace-nowrap transition-colors ${
+                showCursor
+                  ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                  : 'text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
               }`}
             >
-              MP4
+              <MousePointer className="h-3 w-3" />
+              <span>光标</span>
             </button>
+
+            {mode === 'mp4' && (
+              <button
+                type="button"
+                aria-label="切换录制系统声音与麦克风"
+                title={recordAudio ? '录制声音：开启' : '录制声音：关闭'}
+                onClick={onToggleAudio}
+                className={`flex h-6 items-center gap-1 rounded px-1.5 text-[11px] whitespace-nowrap transition-colors ${
+                  recordAudio
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
+                }`}
+              >
+                {recordAudio ? <Mic className="h-3 w-3" /> : <MicOff className="h-3 w-3" />}
+                <span>声音</span>
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={() => onChangeMode('gif')}
-              className={`rounded px-2 py-1 font-mono text-[11px] font-semibold transition-colors ${
-                mode === 'gif'
-                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
-                  : 'text-slate-500 hover:text-slate-900 dark:text-slate-400'
+              aria-label="切换纯静默无界面录制"
+              title={`开录后完全隐藏界面，按 ${stopShortcutLabel} 结束录制`}
+              onClick={onToggleSilentHidden}
+              className={`flex h-6 items-center gap-1 rounded px-1.5 text-[11px] whitespace-nowrap transition-colors ${
+                silentHidden
+                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  : 'text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
               }`}
             >
-              GIF
+              <EyeOff className="h-3 w-3" />
+              <span>静默</span>
             </button>
-          </div>
+
+            <div className="h-3.5 w-px bg-slate-200 dark:bg-slate-700" />
+
+            {phase === 'ready' && (
+              <button
+                type="button"
+                aria-label="开始录制"
+                onClick={onStartNow}
+                className="flex h-6 items-center gap-1 rounded bg-rose-600 px-2.5 text-xs font-medium whitespace-nowrap text-white transition-colors hover:bg-rose-500"
+              >
+                <Play className="h-3 w-3 fill-current" />
+                <span>开始 ({stopShortcutLabel}停)</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              aria-label="放弃当前录制"
+              title="取消录制"
+              onClick={onDiscard}
+              className="flex h-6 w-6 items-center justify-center rounded text-slate-400 transition-colors hover:bg-rose-500/10 hover:text-rose-500"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </>
         ) : (
-          <span className="font-mono text-xs font-bold tracking-tight text-rose-600 dark:text-rose-400">
-            {phase === 'paused' ? `${mode.toUpperCase()} 已暂停` : `REC · ${mode.toUpperCase()}`}
-          </span>
-        )}
-
-        {/* 实时计时器与预计体积（仅在录制或暂停中显示） */}
-        {isStarted && (
-          <div className="flex items-center gap-2 font-mono text-xs tabular-nums">
-            <span className="font-semibold">{formatDurationMs(elapsedMs)}</span>
-            <span aria-hidden="true" className="text-slate-400">
-              ·
-            </span>
-            <span className="text-slate-500 dark:text-slate-400">
-              约 {formatBytes(estimatedBytes)}
-            </span>
-          </div>
-        )}
-
-        {/* GIF 专属参数选择：帧率 (10 / 15 / 20 fps) 与缩放比例 (100% / 75% / 50%) */}
-        {mode === 'gif' && !isStarted && (
+          /* 录制进行中：仅展示极简计时器 + 一键停止按钮 + 静默隐藏按钮 */
           <>
-            <div className="h-4 w-px bg-slate-200 dark:bg-slate-700" />
-            <label className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
-              <span>帧率</span>
-              <select
-                aria-label="GIF 录制帧率"
-                value={fps}
-                onChange={(e) => onChangeFps(Number(e.target.value))}
-                className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-              >
-                <option value={10}>10 fps</option>
-                <option value={15}>15 fps</option>
-                <option value={20}>20 fps</option>
-              </select>
-            </label>
+            <span className="h-2 w-2 shrink-0 rounded-full bg-rose-500 animate-pulse" />
+            <span className="font-mono text-xs font-semibold tabular-nums">
+              {formatDurationMs(elapsedMs)}
+            </span>
+            <span className="font-mono text-[10px] text-slate-400">{mode.toUpperCase()}</span>
 
-            <label className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
-              <span>尺寸</span>
-              <select
-                aria-label="GIF 缩放比例"
-                value={gifScale}
-                onChange={(e) => onChangeGifScale(Number(e.target.value) as 1 | 0.75 | 0.5)}
-                className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-              >
-                <option value={1}>100%</option>
-                <option value={0.75}>75%</option>
-                <option value={0.5}>50%</option>
-              </select>
-            </label>
-          </>
-        )}
-
-        <div className="h-4 w-px bg-slate-200 dark:bg-slate-700" />
-
-        {/* 快捷开关：显示光标；音频开关在 GIF 模式下自动隐藏 */}
-        <button
-          type="button"
-          aria-label="切换录制鼠标光标"
-          title={showCursor ? '包含鼠标光标：开启' : '包含鼠标光标：关闭'}
-          disabled={isStarted}
-          onClick={onToggleCursor}
-          className={`flex h-7 items-center gap-1 rounded-md px-2 text-[11px] whitespace-nowrap shrink-0 transition-colors disabled:opacity-50 ${
-            showCursor
-              ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-              : 'text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
-          }`}
-        >
-          <MousePointer className="h-3.5 w-3.5" />
-          <span>光标</span>
-        </button>
-
-        {mode === 'mp4' && (
-          <button
-            type="button"
-            aria-label="切换录制系统声音与麦克风"
-            title={recordAudio ? '录制声音：开启' : '录制声音：关闭'}
-            disabled={isStarted}
-            onClick={onToggleAudio}
-            className={`flex h-7 items-center gap-1 rounded-md px-2 text-[11px] whitespace-nowrap shrink-0 transition-colors disabled:opacity-50 ${
-              recordAudio
-                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                : 'text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
-            }`}
-          >
-            {recordAudio ? <Mic className="h-3.5 w-3.5" /> : <MicOff className="h-3.5 w-3.5" />}
-            <span>声音</span>
-          </button>
-        )}
-
-        <div className="h-4 w-px bg-slate-200 dark:bg-slate-700" />
-
-        {/* 录制控制主按钮 */}
-        {phase === 'ready' && (
-          <button
-            type="button"
-            aria-label="开始录制"
-            onClick={onStartNow}
-            className="flex h-7 items-center gap-1.5 rounded-md bg-rose-600 px-3 text-xs font-medium whitespace-nowrap shrink-0 text-white transition-colors hover:bg-rose-500"
-          >
-            <Play className="h-3.5 w-3.5 fill-current" />
-            <span>开始录制</span>
-          </button>
-        )}
-
-        {phase === 'recording' && (
-          <>
-            <button
-              type="button"
-              aria-label="暂停录制"
-              onClick={onPause}
-              className="flex h-7 items-center gap-1 rounded-md bg-slate-100 px-2.5 text-xs font-medium whitespace-nowrap shrink-0 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              <Pause className="h-3.5 w-3.5" />
-              <span>暂停</span>
-            </button>
             <button
               type="button"
               aria-label="停止并完成录制"
               onClick={onStop}
-              className="flex h-7 items-center gap-1 rounded-md bg-rose-600 px-3 text-xs font-medium whitespace-nowrap shrink-0 text-white hover:bg-rose-500"
+              className="ml-1 flex h-6 items-center gap-1 rounded bg-rose-600 px-2.5 text-xs font-medium whitespace-nowrap text-white transition-colors hover:bg-rose-500"
             >
-              <Square className="h-3 w-3 fill-current" />
-              <span>停止</span>
+              <Square className="h-2.5 w-2.5 fill-current" />
+              <span>停止 ({stopShortcutLabel})</span>
+            </button>
+
+            <button
+              type="button"
+              aria-label="隐藏控制条进入纯静默录制"
+              title={`隐藏控制条（按 ${stopShortcutLabel} 结束录制）`}
+              onClick={onToggleSilentHidden}
+              className="flex h-6 w-6 items-center justify-center rounded text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            >
+              <EyeOff className="h-3.5 w-3.5" />
             </button>
           </>
         )}
-
-        {phase === 'paused' && (
-          <>
-            <button
-              type="button"
-              aria-label="继续录制"
-              onClick={onResume}
-              className="flex h-7 items-center gap-1 rounded-md bg-sky-600 px-2.5 text-xs font-medium whitespace-nowrap shrink-0 text-white hover:bg-sky-500"
-            >
-              <Play className="h-3.5 w-3.5 fill-current" />
-              <span>继续</span>
-            </button>
-            <button
-              type="button"
-              aria-label="停止并完成录制"
-              onClick={onStop}
-              className="flex h-7 items-center gap-1 rounded-md bg-rose-600 px-3 text-xs font-medium whitespace-nowrap shrink-0 text-white hover:bg-rose-500"
-            >
-              <Square className="h-3 w-3 fill-current" />
-              <span>完成</span>
-            </button>
-          </>
-        )}
-
-        <button
-          type="button"
-          aria-label="放弃当前录制"
-          title="放弃录制"
-          onClick={onDiscard}
-          className="flex h-7 w-7 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-rose-500/10 hover:text-rose-500"
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-        </button>
       </div>
     </>
   );

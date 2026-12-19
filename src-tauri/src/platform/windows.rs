@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Cursor};
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc, Arc, Mutex, OnceLock,
 };
 use std::thread::{self, JoinHandle};
@@ -24,9 +24,10 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 
 use super::win32_ffi::*;
 use super::{
-    CaptureFrame, CaptureRect, PermissionState, PermissionStatusValue, PinCreated,
-    PinImagePayload, PinPatch, PlatformCaptureBackend, PlatformError, PlatformResult,
-    RecordingMode, RecordingStarted, RecordingSummary, StartRecordingOptions, WindowRectInfo,
+    CaptureFrame, CaptureRect, NativeShortcutAction, NativeShortcutBindings, PermissionState,
+    PermissionStatusValue, PinCreated, PinImagePayload, PinPatch, PlatformCaptureBackend,
+    PlatformError, PlatformResult, RecordingMode, RecordingStarted, RecordingSummary,
+    StartRecordingOptions, WindowRectInfo,
 };
 
 // ============================================================================
@@ -383,6 +384,27 @@ unsafe extern "system" fn enum_windows_callback(hwnd: HWND, lparam: LPARAM) -> B
 // 4. 原生轻量置顶无边框位图贴图窗口（Win32 Layered Window，零 WebView2 开销）
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinResizeEdge {
+    Nw,
+    N,
+    Ne,
+    E,
+    Se,
+    S,
+    Sw,
+    W,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PinActiveResize {
+    edge: PinResizeEdge,
+    start_cursor: POINT,
+    start_pos_x: i32,
+    start_pos_y: i32,
+    start_scale: f32,
+}
+
 struct PinSharedState {
     orig_width: u32,
     orig_height: u32,
@@ -393,6 +415,7 @@ struct PinSharedState {
     scale: f32,
     opacity: f32,
     click_through: bool,
+    active_resize: Option<PinActiveResize>,
 }
 
 static PIN_STATES_BY_HWND: OnceLock<Mutex<HashMap<HWND, Arc<Mutex<PinSharedState>>>>> =
@@ -841,6 +864,93 @@ unsafe fn show_pin_context_menu(hwnd: HWND) {
     }
 }
 
+fn hit_test_pin_resize_edge(rect: &RECT, pt: POINT) -> Option<PinResizeEdge> {
+    let w = (rect.right - rect.left).max(1);
+    let h = (rect.bottom - rect.top).max(1);
+    let border = 8.min(w / 4).min(h / 4).max(4);
+    let lx = pt.x - rect.left;
+    let ly = pt.y - rect.top;
+    if lx < 0 || ly < 0 || lx >= w || ly >= h {
+        return None;
+    }
+
+    let on_left = lx < border;
+    let on_right = lx >= w - border;
+    let on_top = ly < border;
+    let on_bottom = ly >= h - border;
+
+    match (on_left, on_right, on_top, on_bottom) {
+        (true, _, true, _) => Some(PinResizeEdge::Nw),
+        (_, true, true, _) => Some(PinResizeEdge::Ne),
+        (true, _, _, true) => Some(PinResizeEdge::Sw),
+        (_, true, _, true) => Some(PinResizeEdge::Se),
+        (_, _, true, _) => Some(PinResizeEdge::N),
+        (_, _, _, true) => Some(PinResizeEdge::S),
+        (true, _, _, _) => Some(PinResizeEdge::W),
+        (_, true, _, _) => Some(PinResizeEdge::E),
+        _ => None,
+    }
+}
+
+fn cursor_id_for_pin_edge(edge: Option<PinResizeEdge>) -> usize {
+    match edge {
+        Some(PinResizeEdge::Nw | PinResizeEdge::Se) => IDC_SIZENWSE_ID,
+        Some(PinResizeEdge::Ne | PinResizeEdge::Sw) => IDC_SIZENESW_ID,
+        Some(PinResizeEdge::W | PinResizeEdge::E) => IDC_SIZEWE_ID,
+        Some(PinResizeEdge::N | PinResizeEdge::S) => IDC_SIZENS_ID,
+        None => IDC_SIZEALL_ID,
+    }
+}
+
+fn compute_pin_drag_resize(
+    orig_width: u32,
+    orig_height: u32,
+    drag: &PinActiveResize,
+    cur_pt: POINT,
+) -> (f32, i32, i32) {
+    let orig_wf = (orig_width as f32).max(1.0);
+    let orig_hf = (orig_height as f32).max(1.0);
+    let start_w = (orig_wf * drag.start_scale).round().max(24.0);
+    let start_h = (orig_hf * drag.start_scale).round().max(24.0);
+    let dx = (cur_pt.x - drag.start_cursor.x) as f32;
+    let dy = (cur_pt.y - drag.start_cursor.y) as f32;
+
+    let raw_scale = match drag.edge {
+        PinResizeEdge::E => (start_w + dx) / orig_wf,
+        PinResizeEdge::W => (start_w - dx) / orig_wf,
+        PinResizeEdge::S => (start_h + dy) / orig_hf,
+        PinResizeEdge::N => (start_h - dy) / orig_hf,
+        PinResizeEdge::Se => (((start_w + dx) / orig_wf) + ((start_h + dy) / orig_hf)) * 0.5,
+        PinResizeEdge::Nw => (((start_w - dx) / orig_wf) + ((start_h - dy) / orig_hf)) * 0.5,
+        PinResizeEdge::Ne => (((start_w + dx) / orig_wf) + ((start_h - dy) / orig_hf)) * 0.5,
+        PinResizeEdge::Sw => (((start_w - dx) / orig_wf) + ((start_h + dy) / orig_hf)) * 0.5,
+    };
+
+    let new_scale = raw_scale.clamp(0.2, 4.0);
+    let new_w = ((orig_wf * new_scale).round() as i32).max(24);
+    let new_h = ((orig_hf * new_scale).round() as i32).max(24);
+    let sw_i = start_w as i32;
+    let sh_i = start_h as i32;
+
+    let new_x = match drag.edge {
+        PinResizeEdge::W | PinResizeEdge::Nw | PinResizeEdge::Sw => {
+            drag.start_pos_x + (sw_i - new_w)
+        }
+        PinResizeEdge::E | PinResizeEdge::Ne | PinResizeEdge::Se => drag.start_pos_x,
+        PinResizeEdge::N | PinResizeEdge::S => drag.start_pos_x - (new_w - sw_i) / 2,
+    };
+
+    let new_y = match drag.edge {
+        PinResizeEdge::N | PinResizeEdge::Nw | PinResizeEdge::Ne => {
+            drag.start_pos_y + (sh_i - new_h)
+        }
+        PinResizeEdge::S | PinResizeEdge::Sw | PinResizeEdge::Se => drag.start_pos_y,
+        PinResizeEdge::W | PinResizeEdge::E => drag.start_pos_y - (new_h - sh_i) / 2,
+    };
+
+    (new_scale, new_x, new_y)
+}
+
 unsafe extern "system" fn pin_window_proc(
     hwnd: HWND,
     msg: UINT,
@@ -848,11 +958,60 @@ unsafe extern "system" fn pin_window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_SETCURSOR => {
+            if (lparam & 0xFFFF) == HTCLIENT {
+                let mut active_edge = None;
+                let state_arc = pin_registry().lock().ok().and_then(|m| m.get(&hwnd).cloned());
+                if let Some(ref arc) = state_arc {
+                    if let Ok(st) = arc.lock() {
+                        active_edge = st.active_resize.map(|r| r.edge);
+                    };
+                }
+                let edge = active_edge.or_else(|| {
+                    let mut rect = RECT::default();
+                    let mut pt = POINT::default();
+                    if GetWindowRect(hwnd, &mut rect) != 0 && GetCursorPos(&mut pt) != 0 {
+                        hit_test_pin_resize_edge(&rect, pt)
+                    } else {
+                        None
+                    }
+                });
+                let cid = cursor_id_for_pin_edge(edge);
+                let _ = SetCursor(LoadCursorW(0, cid as *const u16));
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_LBUTTONDOWN => {
-            // 原生无延迟窗口拖拽
+            let mut rect = RECT::default();
+            let mut pt = POINT::default();
+            let hit_edge = if GetWindowRect(hwnd, &mut rect) != 0 && GetCursorPos(&mut pt) != 0 {
+                hit_test_pin_resize_edge(&rect, pt)
+            } else {
+                None
+            };
+
+            if let Some(edge) = hit_edge {
+                let state_arc = pin_registry().lock().ok().and_then(|m| m.get(&hwnd).cloned());
+                if let Some(arc) = state_arc {
+                    if let Ok(mut st) = arc.lock() {
+                        st.active_resize = Some(PinActiveResize {
+                            edge,
+                            start_cursor: pt,
+                            start_pos_x: st.pos_x,
+                            start_pos_y: st.pos_y,
+                            start_scale: st.scale,
+                        });
+                    };
+                    let _ = SetCapture(hwnd);
+                    let _ = SetCursor(LoadCursorW(0, cursor_id_for_pin_edge(Some(edge)) as *const u16));
+                    return 0;
+                }
+            }
+
+            // 中部点击：原生无延迟窗口拖拽移动
             ReleaseCapture();
             SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
-            let mut rect = RECT::default();
             if GetWindowRect(hwnd, &mut rect) != 0 {
                 let state_arc = pin_registry().lock().ok().and_then(|m| m.get(&hwnd).cloned());
                 if let Some(arc) = state_arc {
@@ -864,8 +1023,53 @@ unsafe extern "system" fn pin_window_proc(
             }
             0
         }
+        WM_MOUSEMOVE => {
+            let state_arc = pin_registry().lock().ok().and_then(|m| m.get(&hwnd).cloned());
+            if let Some(arc) = state_arc {
+                if let Ok(mut st) = arc.lock() {
+                    if let Some(drag) = st.active_resize {
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt) != 0 {
+                            let (new_scale, new_x, new_y) =
+                                compute_pin_drag_resize(st.orig_width, st.orig_height, &drag, pt);
+                            if (st.scale - new_scale).abs() > 0.002
+                                || st.pos_x != new_x
+                                || st.pos_y != new_y
+                            {
+                                st.scale = new_scale;
+                                st.pos_x = new_x;
+                                st.pos_y = new_y;
+                                repaint_layered_pin(hwnd, &st);
+                            }
+                        }
+                        return 0;
+                    }
+                };
+            }
+            0
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            let state_arc = pin_registry().lock().ok().and_then(|m| m.get(&hwnd).cloned());
+            if let Some(arc) = state_arc {
+                if let Ok(mut st) = arc.lock() {
+                    st.active_resize = None;
+                };
+            }
+            if msg == WM_LBUTTONUP {
+                let _ = ReleaseCapture();
+            }
+            0
+        }
         WM_LBUTTONDBLCLK => {
-            // 双击关闭贴图
+            // 双击中心区域关闭贴图（在边缘快速点击微调尺寸时不误关）
+            let mut rect = RECT::default();
+            let mut pt = POINT::default();
+            if GetWindowRect(hwnd, &mut rect) != 0
+                && GetCursorPos(&mut pt) != 0
+                && hit_test_pin_resize_edge(&rect, pt).is_some()
+            {
+                return 0;
+            }
             DestroyWindow(hwnd);
             0
         }
@@ -892,7 +1096,7 @@ unsafe extern "system" fn pin_window_proc(
                     if ctrl_down {
                         st.opacity = (st.opacity + step * 0.08).clamp(0.15, 1.0);
                     } else {
-                        st.scale = (st.scale + step * 0.1).clamp(0.25, 3.5);
+                        st.scale = (st.scale + step * 0.1).clamp(0.2, 4.0);
                     }
                     repaint_layered_pin(hwnd, &st);
                 };
@@ -947,7 +1151,7 @@ fn spawn_native_layered_pin_window(
                 cbWndExtra: 0,
                 hInstance: hinstance,
                 hIcon: 0,
-                hCursor: LoadCursorW(0, IDC_SIZEALL_ID as *const u16),
+                hCursor: 0,
                 hbrBackground: 0,
                 lpszMenuName: std::ptr::null(),
                 lpszClassName: class_name.as_ptr(),
@@ -1357,9 +1561,10 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
             png_bytes: raw_bytes,
             pos_x: payload.rect.x,
             pos_y: payload.rect.y,
-            scale: payload.scale.unwrap_or(1.0).clamp(0.25, 3.5),
+            scale: payload.scale.unwrap_or(1.0).clamp(0.2, 4.0),
             opacity: payload.opacity.unwrap_or(1.0).clamp(0.15, 1.0),
             click_through: false,
+            active_resize: None,
         }));
 
         let hwnd = spawn_native_layered_pin_window(Arc::clone(&shared))?;
@@ -1652,6 +1857,7 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
             scale: 1.0,
             opacity: 1.0,
             click_through: false,
+            active_resize: None,
         }));
 
         let hwnd = spawn_native_layered_pin_window(Arc::clone(&shared))?;
@@ -1677,6 +1883,616 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
     fn set_launch_at_login(&self, enabled: bool) -> PlatformResult<bool> {
         write_win32_launch_at_login(enabled)
     }
+
+    fn install_global_shortcut_hook(
+        &self,
+        callback: Box<dyn Fn(NativeShortcutAction) + Send + Sync + 'static>,
+    ) -> PlatformResult<bool> {
+        install_win32_ll_keyboard_hook(callback)
+    }
+
+    fn update_global_shortcut_hook(
+        &self,
+        bindings: &NativeShortcutBindings,
+    ) -> PlatformResult<[bool; 4]> {
+        Ok(update_win32_ll_keyboard_bindings(bindings))
+    }
+
+    fn set_shortcut_recording_paused(&self, paused: bool) {
+        HOOK_RECORDING_PAUSED.store(paused, Ordering::Relaxed);
+        if paused {
+            HOOK_HELD_VK.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn prepare_overlay_window(&self, raw_hwnd: isize) {
+        disable_win32_dwm_transitions(raw_hwnd);
+    }
+
+    fn activate_overlay_window(&self, raw_hwnd: isize, rect: CaptureRect) {
+        force_activate_win32_overlay(raw_hwnd, rect);
+    }
+
+    fn show_tray_startup_notice(&self, title: &str, subtitle: &str) {
+        spawn_win32_tray_startup_toast(title, subtitle);
+    }
+}
+
+// ============================================================================
+// 8. 无锁 Win32 WH_KEYBOARD_LL 全局低级键盘钩子（后台 F1 秒开兜底）与前台窗口激活
+// ============================================================================
+
+const HOOK_MOD_CTRL: u32 = 1 << 8;
+const HOOK_MOD_ALT: u32 = 1 << 9;
+const HOOK_MOD_SHIFT: u32 = 1 << 10;
+const HOOK_MOD_WIN: u32 = 1 << 11;
+const HOOK_BINDING_VALID: u32 = 1 << 16;
+
+static HOOK_BINDING_CAPTURE: AtomicU32 = AtomicU32::new(0);
+static HOOK_BINDING_RECORD: AtomicU32 = AtomicU32::new(0);
+static HOOK_BINDING_QUICK_PIN: AtomicU32 = AtomicU32::new(0);
+static HOOK_BINDING_TOGGLE_PINS: AtomicU32 = AtomicU32::new(0);
+static HOOK_RECORDING_PAUSED: AtomicBool = AtomicBool::new(false);
+static HOOK_INSTALLED_OK: AtomicBool = AtomicBool::new(false);
+static HOOK_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+static HOOK_HELD_VK: AtomicU32 = AtomicU32::new(0);
+static HOOK_ACTION_TX: OnceLock<mpsc::Sender<NativeShortcutAction>> = OnceLock::new();
+
+fn map_token_to_win32_vk(token: &str) -> Option<u8> {
+    let upper = token.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "F1" => Some(0x70),
+        "F2" => Some(0x71),
+        "F3" => Some(0x72),
+        "F4" => Some(0x73),
+        "F5" => Some(0x74),
+        "F6" => Some(0x75),
+        "F7" => Some(0x76),
+        "F8" => Some(0x77),
+        "F9" => Some(0x78),
+        "F10" => Some(0x79),
+        "F11" => Some(0x7A),
+        "F12" => Some(0x7B),
+        "SPACE" => Some(0x20),
+        "ESC" | "ESCAPE" => Some(0x1B),
+        "ENTER" | "RETURN" => Some(0x0D),
+        "TAB" => Some(0x09),
+        "BACKSPACE" => Some(0x08),
+        "DELETE" | "DEL" => Some(0x2E),
+        "INSERT" | "INS" => Some(0x2D),
+        "HOME" => Some(0x24),
+        "END" => Some(0x23),
+        "PAGEUP" | "PGUP" => Some(0x21),
+        "PAGEDOWN" | "PGDN" => Some(0x22),
+        "LEFT" | "ARROWLEFT" => Some(0x25),
+        "UP" | "ARROWUP" => Some(0x26),
+        "RIGHT" | "ARROWRIGHT" => Some(0x27),
+        "DOWN" | "ARROWDOWN" => Some(0x28),
+        "PRINTSCREEN" | "PRTSC" | "SNAPSHOT" => Some(0x2C),
+        "`" | "~" | "BACKQUOTE" => Some(0xC0),
+        "-" | "_" | "MINUS" => Some(0xBD),
+        "=" | "+" | "EQUAL" => Some(0xBB),
+        "[" => Some(0xDB),
+        "]" => Some(0xDD),
+        "\\" => Some(0xDC),
+        ";" => Some(0xBA),
+        "'" => Some(0xDE),
+        "," => Some(0xBC),
+        "." => Some(0xBE),
+        "/" => Some(0xBF),
+        _ => {
+            let bytes = upper.as_bytes();
+            if bytes.len() == 1 {
+                let b = bytes[0];
+                if b.is_ascii_uppercase() || b.is_ascii_digit() {
+                    return Some(b);
+                }
+            }
+            None
+        }
+    }
+}
+
+fn encode_win32_hook_shortcut(raw: &str) -> u32 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let mut mods: u32 = 0;
+    let mut vk: Option<u8> = None;
+
+    for part in trimmed.split('+').map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        let lower = part.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" => mods |= HOOK_MOD_CTRL,
+            "alt" | "option" => mods |= HOOK_MOD_ALT,
+            "shift" => mods |= HOOK_MOD_SHIFT,
+            "meta" | "super" | "cmd" | "command" | "win" => mods |= HOOK_MOD_WIN,
+            _ => {
+                if let Some(code) = map_token_to_win32_vk(part) {
+                    vk = Some(code);
+                } else {
+                    return 0;
+                }
+            }
+        }
+    }
+
+    match vk {
+        Some(v) => HOOK_BINDING_VALID | mods | (v as u32),
+        None => 0,
+    }
+}
+
+unsafe extern "system" fn low_level_keyboard_proc(
+    n_code: i32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    if n_code >= 0 && l_param != 0 && !HOOK_RECORDING_PAUSED.load(Ordering::Relaxed) {
+        let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
+        if (kb.flags & LLKHF_INJECTED) == 0 && kb.vkCode > 0 && kb.vkCode <= 0xFF {
+            let msg = w_param as UINT;
+            if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                if HOOK_HELD_VK.load(Ordering::Relaxed) == kb.vkCode {
+                    HOOK_HELD_VK.store(0, Ordering::Relaxed);
+                }
+            } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                let mut mods: u32 = 0;
+                if (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0 {
+                    mods |= HOOK_MOD_CTRL;
+                }
+                if (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0
+                    || (kb.flags & LLKHF_ALTDOWN) != 0
+                {
+                    mods |= HOOK_MOD_ALT;
+                }
+                if (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0 {
+                    mods |= HOOK_MOD_SHIFT;
+                }
+                if (GetAsyncKeyState(VK_LWIN) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_RWIN) as u16 & 0x8000) != 0
+                {
+                    mods |= HOOK_MOD_WIN;
+                }
+
+                let packed = HOOK_BINDING_VALID | mods | (kb.vkCode & 0xFF);
+                let matched = if packed == HOOK_BINDING_CAPTURE.load(Ordering::Relaxed) {
+                    Some(NativeShortcutAction::StartCapture)
+                } else if packed == HOOK_BINDING_RECORD.load(Ordering::Relaxed) {
+                    Some(NativeShortcutAction::StartRegionRecord)
+                } else if packed == HOOK_BINDING_QUICK_PIN.load(Ordering::Relaxed) {
+                    Some(NativeShortcutAction::QuickPinClipboard)
+                } else if packed == HOOK_BINDING_TOGGLE_PINS.load(Ordering::Relaxed) {
+                    Some(NativeShortcutAction::TogglePinsVisibility)
+                } else {
+                    None
+                };
+
+                if let Some(action) = matched {
+                    if HOOK_HELD_VK.swap(kb.vkCode, Ordering::Relaxed) != kb.vkCode {
+                        if let Some(tx) = HOOK_ACTION_TX.get() {
+                            let _ = tx.send(action);
+                        }
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+    CallNextHookEx(0, n_code, w_param, l_param)
+}
+
+fn install_win32_ll_keyboard_hook(
+    callback: Box<dyn Fn(NativeShortcutAction) + Send + Sync + 'static>,
+) -> PlatformResult<bool> {
+    if HOOK_THREAD_STARTED.swap(true, Ordering::AcqRel) {
+        return Ok(HOOK_INSTALLED_OK.load(Ordering::Acquire));
+    }
+
+    let (action_tx, action_rx) = mpsc::channel::<NativeShortcutAction>();
+    let _ = HOOK_ACTION_TX.set(action_tx);
+
+    // 独立异步派发线程：确保低级键盘钩子回调绝不因屏幕捕获或窗口操作而耗时超时
+    let _ = thread::Builder::new()
+        .name("snaplite-hotkey-dispatch".into())
+        .spawn(move || {
+            while let Ok(action) = action_rx.recv() {
+                callback(action);
+            }
+        });
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+    let _ = thread::Builder::new()
+        .name("snaplite-kbd-ll-hook".into())
+        .spawn(move || unsafe {
+            let hmod = GetModuleHandleW(std::ptr::null());
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0);
+            if hook == 0 {
+                let _ = ready_tx.send(false);
+                return;
+            }
+            HOOK_INSTALLED_OK.store(true, Ordering::Release);
+            let _ = ready_tx.send(true);
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = UnhookWindowsHookEx(hook);
+            HOOK_INSTALLED_OK.store(false, Ordering::Release);
+        });
+
+    Ok(ready_rx
+        .recv_timeout(Duration::from_millis(800))
+        .unwrap_or(false))
+}
+
+fn update_win32_ll_keyboard_bindings(bindings: &NativeShortcutBindings) -> [bool; 4] {
+    let b0 = encode_win32_hook_shortcut(&bindings.start_capture);
+    let b1 = encode_win32_hook_shortcut(&bindings.start_region_record);
+    let b2 = encode_win32_hook_shortcut(&bindings.quick_pin_clipboard);
+    let b3 = encode_win32_hook_shortcut(&bindings.toggle_pins_visibility);
+
+    HOOK_BINDING_CAPTURE.store(b0, Ordering::Relaxed);
+    HOOK_BINDING_RECORD.store(b1, Ordering::Relaxed);
+    HOOK_BINDING_QUICK_PIN.store(b2, Ordering::Relaxed);
+    HOOK_BINDING_TOGGLE_PINS.store(b3, Ordering::Relaxed);
+    HOOK_HELD_VK.store(0, Ordering::Relaxed);
+
+    let hook_live = HOOK_INSTALLED_OK.load(Ordering::Acquire);
+    [
+        hook_live && b0 != 0,
+        hook_live && b1 != 0,
+        hook_live && b2 != 0,
+        hook_live && b3 != 0,
+    ]
+}
+
+fn disable_win32_dwm_transitions(raw_hwnd: isize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let disable: BOOL = 1;
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd as HWND,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&disable as *const BOOL) as *const c_void,
+            std::mem::size_of::<BOOL>() as DWORD,
+        );
+    }
+}
+
+fn force_activate_win32_overlay(raw_hwnd: isize, rect: CaptureRect) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    disable_win32_dwm_transitions(raw_hwnd);
+    unsafe {
+        let hwnd = raw_hwnd as HWND;
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if rect.width > 0 && rect.height > 0 {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                rect.x,
+                rect.y,
+                rect.width as i32,
+                rect.height as i32,
+                SWP_SHOWWINDOW,
+            );
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+
+        let fg_hwnd = GetForegroundWindow();
+        if fg_hwnd == hwnd {
+            let _ = SetFocus(hwnd);
+            return;
+        }
+
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg_hwnd != 0 {
+            GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+        } else {
+            0
+        };
+
+        let attached = if fg_tid != 0 && fg_tid != cur_tid {
+            AttachThreadInput(fg_tid, cur_tid, 1) != 0
+        } else {
+            false
+        };
+
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(hwnd);
+
+        if attached {
+            let _ = AttachThreadInput(fg_tid, cur_tid, 0);
+        }
+
+        // 若仍受 Windows 前台锁限制，合成未分配虚拟键 0xE8 解锁后台进程置顶聚焦（不触发 Alt 菜单栏闪烁）
+        if GetForegroundWindow() != hwnd {
+            keybd_event(0xE8, 0, 0, 0);
+            keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetActiveWindow(hwnd);
+            let _ = SetFocus(hwnd);
+        }
+    }
+}
+
+struct TrayStartupToastText {
+    title: Vec<u16>,
+    subtitle: Vec<u16>,
+    scale: f64,
+}
+
+static TRAY_TOAST_TEXT: OnceLock<Mutex<TrayStartupToastText>> = OnceLock::new();
+static TRAY_TOAST_CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
+
+unsafe extern "system" fn tray_startup_toast_proc(
+    hwnd: HWND,
+    msg: UINT,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if hdc != 0 {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rc);
+                let w = (rc.right - rc.left).max(1);
+                let h = (rc.bottom - rc.top).max(1);
+
+                // COLORREF 为 0x00BBGGRR
+                let border_brush = CreateSolidBrush(0x0047_3528); // #283547 深石板边框
+                let bg_brush = CreateSolidBrush(0x0026_170F); // #0F1726 深邃底色
+                let accent_brush = CreateSolidBrush(0x00E9_A50E); // #0EA5E9 天青强调色
+
+                let outer_rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                };
+                let inner_rc = RECT {
+                    left: 1,
+                    top: 1,
+                    right: (w - 1).max(1),
+                    bottom: (h - 1).max(1),
+                };
+                let accent_w = 4.max((w as f32 * 0.014).round() as i32);
+                let accent_rc = RECT {
+                    left: 1,
+                    top: 1,
+                    right: (1 + accent_w).min(w),
+                    bottom: (h - 1).max(1),
+                };
+
+                let _ = FillRect(hdc, &outer_rc, border_brush);
+                let _ = FillRect(hdc, &inner_rc, bg_brush);
+                let _ = FillRect(hdc, &accent_rc, accent_brush);
+
+                DeleteObject(border_brush);
+                DeleteObject(bg_brush);
+                DeleteObject(accent_brush);
+
+                if let Some(lock) = TRAY_TOAST_TEXT.get() {
+                    if let Ok(data) = lock.lock() {
+                        let sc = data.scale.clamp(1.0, 3.0);
+                        let title_h = -((14.0 * sc).round() as i32);
+                        let sub_h = -((12.0 * sc).round() as i32);
+                        let face = to_wide_null("Microsoft YaHei UI");
+
+                        let font_title = CreateFontW(
+                            title_h,
+                            0,
+                            0,
+                            0,
+                            600,
+                            0,
+                            0,
+                            0,
+                            DEFAULT_CHARSET,
+                            0,
+                            0,
+                            CLEARTYPE_QUALITY,
+                            0,
+                            face.as_ptr(),
+                        );
+                        let font_sub = CreateFontW(
+                            sub_h,
+                            0,
+                            0,
+                            0,
+                            400,
+                            0,
+                            0,
+                            0,
+                            DEFAULT_CHARSET,
+                            0,
+                            0,
+                            CLEARTYPE_QUALITY,
+                            0,
+                            face.as_ptr(),
+                        );
+
+                        let _ = SetBkMode(hdc, TRANSPARENT_BK);
+                        let pad_left = (16.0 * sc).round() as i32;
+                        let pad_right = (12.0 * sc).round() as i32;
+                        let top_split = (h as f32 * 0.52).round() as i32;
+
+                        let mut title_rc = RECT {
+                            left: pad_left,
+                            top: (8.0 * sc).round() as i32,
+                            right: (w - pad_right).max(pad_left + 10),
+                            bottom: top_split,
+                        };
+                        let old_font = SelectObject(hdc, font_title);
+                        let _ = SetTextColor(hdc, 0x00FA_F8F5);
+                        let _ = DrawTextW(
+                            hdc,
+                            data.title.as_ptr(),
+                            -1,
+                            &mut title_rc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+
+                        let mut sub_rc = RECT {
+                            left: pad_left,
+                            top: top_split - (2.0 * sc).round() as i32,
+                            right: (w - pad_right).max(pad_left + 10),
+                            bottom: h - (8.0 * sc).round() as i32,
+                        };
+                        let _ = SelectObject(hdc, font_sub);
+                        let _ = SetTextColor(hdc, 0x00D8_B494);
+                        let _ = DrawTextW(
+                            hdc,
+                            data.subtitle.as_ptr(),
+                            -1,
+                            &mut sub_rc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+
+                        let _ = SelectObject(hdc, old_font);
+                        if font_title != 0 {
+                            DeleteObject(font_title);
+                        }
+                        if font_sub != 0 {
+                            DeleteObject(font_sub);
+                        }
+                    };
+                }
+                let _ = EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_TIMER => {
+            let _ = KillTimer(hwnd, 1);
+            let _ = DestroyWindow(hwnd);
+            0
+        }
+        WM_CLOSE => {
+            let _ = KillTimer(hwnd, 1);
+            let _ = DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn spawn_win32_tray_startup_toast(title: &str, subtitle: &str) {
+    let title_w = to_wide_null(title);
+    let subtitle_w = to_wide_null(subtitle);
+    let scale = query_system_scale_factor().clamp(1.0, 3.0);
+
+    let store = TRAY_TOAST_TEXT.get_or_init(|| {
+        Mutex::new(TrayStartupToastText {
+            title: Vec::new(),
+            subtitle: Vec::new(),
+            scale: 1.0,
+        })
+    });
+    if let Ok(mut guard) = store.lock() {
+        guard.title = title_w;
+        guard.subtitle = subtitle_w;
+        guard.scale = scale;
+    };
+
+    let _ = thread::Builder::new()
+        .name("snaplite-tray-toast".into())
+        .spawn(move || unsafe {
+            let hinstance = GetModuleHandleW(std::ptr::null());
+            let class_name = to_wide_null("SnapLiteTrayStartupToastClass");
+
+            TRAY_TOAST_CLASS_REGISTERED.get_or_init(|| {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as UINT,
+                    style: 0,
+                    lpfnWndProc: Some(tray_startup_toast_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinstance,
+                    hIcon: 0,
+                    hCursor: LoadCursorW(0, IDC_ARROW_ID as *const u16),
+                    hbrBackground: 0,
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                    hIconSm: 0,
+                };
+                let _ = RegisterClassExW(&wc);
+            });
+
+            let mut work = RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            };
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                (&mut work as *mut RECT) as *mut c_void,
+                0,
+            );
+
+            let card_w = (324.0 * scale).round() as i32;
+            let card_h = (70.0 * scale).round() as i32;
+            let margin = (14.0 * scale).round() as i32;
+            let pos_x = (work.right - card_w - margin).max(work.left + 8);
+            let pos_y = (work.bottom - card_h - margin).max(work.top + 8);
+
+            let win_name = to_wide_null("SnapLite Ready");
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class_name.as_ptr(),
+                win_name.as_ptr(),
+                WS_POPUP,
+                pos_x,
+                pos_y,
+                card_w,
+                card_h,
+                0,
+                0,
+                hinstance,
+                std::ptr::null(),
+            );
+            if hwnd == 0 {
+                return;
+            }
+
+            disable_win32_dwm_transitions(hwnd as isize);
+            let corner_pref: DWORD = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner_pref as *const DWORD) as *const c_void,
+                std::mem::size_of::<DWORD>() as DWORD,
+            );
+
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetTimer(hwnd, 1, 3400, std::ptr::null());
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
 }
 
 fn query_system_scale_factor() -> f64 {

@@ -48,6 +48,13 @@ import {
   type UpdateCheckResult,
 } from '../utils/updater';
 
+let shortcutCaptureLockActive = false;
+let shortcutCaptureCooldownUntil = 0;
+
+export function isShortcutCaptureGuardActive(): boolean {
+  return shortcutCaptureLockActive || Date.now() < shortcutCaptureCooldownUntil;
+}
+
 interface SettingsModalProps {
   standalone?: boolean;
   activeTab: SettingsTabId;
@@ -164,14 +171,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  // 录制自定义全局快捷键输入
+  // 录制自定义全局快捷键输入（录入期间同步解绑系统级全局热键与低级键盘钩子，并在录入结束后保留冷却锁，绝不误触发截图）
   useEffect(() => {
-    if (!recordingShortcutKey) return;
+    if (!recordingShortcutKey) {
+      shortcutCaptureLockActive = false;
+      return;
+    }
+    shortcutCaptureLockActive = true;
+    shortcutCaptureCooldownUntil = Date.now() + 800;
+    void captureBridge.setShortcutRecording(true);
+
+    const releaseGuardWithCooldown = () => {
+      shortcutCaptureLockActive = false;
+      shortcutCaptureCooldownUntil = Date.now() + 650;
+      window.setTimeout(() => {
+        if (!shortcutCaptureLockActive) {
+          void captureBridge.setShortcutRecording(false);
+        }
+      }, 260);
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
+      shortcutCaptureCooldownUntil = Date.now() + 800;
+
       if (e.key === 'Escape') {
         setRecordingShortcutKey(null);
+        releaseGuardWithCooldown();
         return;
       }
       const formatted = formatKeyboardEventToShortcut(e);
@@ -181,12 +209,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           [recordingShortcutKey]: formatted,
         };
         setRecordingShortcutKey(null);
-        void applyAndRegisterShortcuts(nextShortcuts);
+        void applyAndRegisterShortcuts(nextShortcuts).finally(() => {
+          releaseGuardWithCooldown();
+        });
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
   }, [recordingShortcutKey, settings.shortcuts, onUpdateSettings]);
+
+  useEffect(() => {
+    return () => {
+      if (shortcutCaptureLockActive) {
+        shortcutCaptureLockActive = false;
+        void captureBridge.setShortcutRecording(false);
+      }
+    };
+  }, []);
 
   const conflicts = useMemo(
     () => detectShortcutConflicts(settings.shortcuts),
@@ -511,9 +552,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <button
                             type="button"
                             aria-label={`修改快捷键 ${info.title}`}
-                            onClick={() =>
-                              setRecordingShortcutKey((prev) => (prev === key ? null : key))
-                            }
+                            onClick={() => {
+                              if (recordingShortcutKey === key) {
+                                shortcutCaptureLockActive = false;
+                                shortcutCaptureCooldownUntil = Date.now() + 500;
+                                setRecordingShortcutKey(null);
+                                void captureBridge.setShortcutRecording(false);
+                              } else {
+                                shortcutCaptureLockActive = true;
+                                shortcutCaptureCooldownUntil = Date.now() + 1200;
+                                void captureBridge.setShortcutRecording(true);
+                                setRecordingShortcutKey(key);
+                              }
+                            }}
                             className={`flex min-w-[116px] shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold whitespace-nowrap transition-colors ${
                               isRecording
                                 ? 'border-sky-500 bg-sky-500/10 text-sky-600 dark:text-sky-300'

@@ -8,6 +8,24 @@ import {
   X,
 } from 'lucide-react';
 import type { AppSettings, PinItem } from '../types/snaplite';
+import { computePinResizeByHandle, type ResizeHandle } from '../utils/geometry';
+
+const PIN_RESIZE_ZONES: Array<{
+  id: ResizeHandle;
+  label: string;
+  cursor: string;
+  className: string;
+  isCorner?: boolean;
+}> = [
+  { id: 'n', label: '上边缘', cursor: 'cursor-ns-resize', className: 'inset-x-2.5 top-0 h-2' },
+  { id: 's', label: '下边缘', cursor: 'cursor-ns-resize', className: 'inset-x-2.5 bottom-0 h-2' },
+  { id: 'w', label: '左边缘', cursor: 'cursor-ew-resize', className: 'inset-y-2.5 left-0 w-2' },
+  { id: 'e', label: '右边缘', cursor: 'cursor-ew-resize', className: 'inset-y-2.5 right-0 w-2' },
+  { id: 'nw', label: '左上角', cursor: 'cursor-nwse-resize', className: 'left-0 top-0 h-3 w-3', isCorner: true },
+  { id: 'ne', label: '右上角', cursor: 'cursor-nesw-resize', className: 'right-0 top-0 h-3 w-3', isCorner: true },
+  { id: 'sw', label: '左下角', cursor: 'cursor-nesw-resize', className: 'bottom-0 left-0 h-3 w-3', isCorner: true },
+  { id: 'se', label: '右下角', cursor: 'cursor-nwse-resize', className: 'bottom-0 right-0 h-3 w-3', isCorner: true },
+];
 
 interface PinLayerProps {
   pins: PinItem[];
@@ -46,6 +64,15 @@ export const PinLayer: React.FC<PinLayerProps> = ({
     origX: number;
     origY: number;
   } | null>(null);
+  const [resizing, setResizing] = useState<{
+    pinId: string;
+    handle: ResizeHandle;
+    startMouseX: number;
+    startMouseY: number;
+    startPosX: number;
+    startPosY: number;
+    startScale: number;
+  } | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [focusedPinId, setFocusedPinId] = useState<string | null>(null);
 
@@ -72,6 +99,38 @@ export const PinLayer: React.FC<PinLayerProps> = ({
       window.removeEventListener('mouseup', onUp);
     };
   }, [dragging, pins, onUpdatePin]);
+
+  useEffect(() => {
+    if (!resizing) return;
+    const onMove = (e: MouseEvent) => {
+      const target = pins.find((p) => p.pinId === resizing.pinId);
+      if (!target) return;
+      const next = computePinResizeByHandle({
+        startPos: { x: resizing.startPosX, y: resizing.startPosY },
+        startScale: resizing.startScale,
+        naturalSize: { width: target.naturalWidth, height: target.naturalHeight },
+        handle: resizing.handle,
+        dx: e.clientX - resizing.startMouseX,
+        dy: e.clientY - resizing.startMouseY,
+      });
+      onUpdatePin(resizing.pinId, {
+        scale: next.scale,
+        rect: {
+          x: next.x,
+          y: next.y,
+          width: next.width,
+          height: next.height,
+        },
+      });
+    };
+    const onUp = () => setResizing(null);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [resizing, pins, onUpdatePin]);
 
   useEffect(() => {
     if (!menu) return;
@@ -147,8 +206,8 @@ export const PinLayer: React.FC<PinLayerProps> = ({
               } else {
                 // 滚轮无级缩放
                 const nextScale = Math.max(
-                  0.25,
-                  Math.min(3, Number((pin.scale + delta * 0.1).toFixed(2)))
+                  0.2,
+                  Math.min(4, Number((pin.scale + delta * 0.1).toFixed(2)))
                 );
                 onUpdatePin(pin.pinId, { scale: nextScale });
               }
@@ -197,6 +256,46 @@ export const PinLayer: React.FC<PinLayerProps> = ({
                 </button>
               </div>
             )}
+
+            {/* 四边 + 四角 8 方向拖拽缩放热区（与原生 Win32 贴图窗一致） */}
+            {!pin.clickThrough &&
+              PIN_RESIZE_ZONES.map((zone) => (
+                <div
+                  key={zone.id}
+                  role="slider"
+                  aria-label={`拖拽调整贴图尺寸 ${zone.label}`}
+                  aria-valuenow={Math.round(pin.scale * 100)}
+                  tabIndex={-1}
+                  data-testid={`pin-${index}-resize-${zone.id}`}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  onMouseDown={(e) => {
+                    if (e.button !== 0) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setFocusedPinId(pin.pinId);
+                    setMenu(null);
+                    setResizing({
+                      pinId: pin.pinId,
+                      handle: zone.id,
+                      startMouseX: e.clientX,
+                      startMouseY: e.clientY,
+                      startPosX: pin.rect.x,
+                      startPosY: pin.rect.y,
+                      startScale: pin.scale,
+                    });
+                  }}
+                  className={`absolute z-20 ${zone.cursor} ${zone.className}`}
+                >
+                  {zone.isCorner && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none block h-full w-full opacity-0 transition-opacity group-hover:opacity-100"
+                    >
+                      <span className="block h-2 w-2 rounded-xs border border-sky-500 bg-white/95 shadow-xs" />
+                    </span>
+                  )}
+                </div>
+              ))}
           </div>
         );
       })}

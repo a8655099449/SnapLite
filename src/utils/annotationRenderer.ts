@@ -114,16 +114,13 @@ export function renderAnnotationsToContext(
         }
       }
     } else if (item.tool === 'text' && item.text) {
-      const fontSize = Math.max(14, 12 + item.strokeWidth * 2.2);
-      ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif`;
+      const fontSize = getTextAnnotationFontSize(item.strokeWidth);
+      ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif`;
       ctx.textBaseline = 'top';
+      ctx.fillStyle = item.color;
       const lines = item.text.split('\n');
       lines.forEach((line, idx) => {
-        const ly = y1 + idx * (fontSize * 1.3);
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = 'rgba(15, 23, 42, 0.55)';
-        ctx.strokeText(line, x1, ly);
-        ctx.fillStyle = item.color;
+        const ly = y1 + idx * (fontSize * 1.32);
         ctx.fillText(line, x1, ly);
       });
     } else if (item.tool === 'step') {
@@ -147,6 +144,76 @@ export function renderAnnotationsToContext(
 
     ctx.restore();
   }
+}
+
+export function getTextAnnotationFontSize(strokeWidth: number): number {
+  return Math.max(15, Math.round(12 + strokeWidth * 2.4));
+}
+
+function estimateTextLineWidth(line: string, fontSize: number): number {
+  let width = 0;
+  for (const ch of line) {
+    width += ch.charCodeAt(0) > 0xff ? fontSize * 1.02 : fontSize * 0.62;
+  }
+  return Math.max(fontSize, Math.ceil(width));
+}
+
+/**
+ * 计算已添加文字标注在选区局部坐标系中的包围盒，用于单击选中、拖拽移动与双击二次编辑命中检测
+ */
+export function getTextAnnotationBounds(
+  item: AnnotationItem,
+  ctx?: CanvasRenderingContext2D | null
+): CaptureRect {
+  const fontSize = getTextAnnotationFontSize(item.strokeWidth);
+  const lines = (item.text ?? '').split('\n');
+  let maxLineW = fontSize;
+
+  if (ctx) {
+    ctx.save();
+    ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif`;
+    for (const line of lines) {
+      maxLineW = Math.max(maxLineW, Math.ceil(ctx.measureText(line).width));
+    }
+    ctx.restore();
+  } else {
+    for (const line of lines) {
+      maxLineW = Math.max(maxLineW, estimateTextLineWidth(line, fontSize));
+    }
+  }
+
+  const lineHeight = Math.ceil(fontSize * 1.32);
+  return {
+    x: Math.round(item.start.x - 4),
+    y: Math.round(item.start.y - 3),
+    width: Math.max(24, maxLineW + 8),
+    height: Math.max(lineHeight, lines.length * lineHeight + 6),
+  };
+}
+
+/**
+ * 逆序查找光标点击处最上层的文字标注项
+ */
+export function findTextAnnotationAtPoint(
+  localX: number,
+  localY: number,
+  items: AnnotationItem[],
+  ctx?: CanvasRenderingContext2D | null
+): AnnotationItem | null {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item.tool !== 'text' || !item.text) continue;
+    const box = getTextAnnotationBounds(item, ctx);
+    if (
+      localX >= box.x &&
+      localX <= box.x + box.width &&
+      localY >= box.y &&
+      localY <= box.y + box.height
+    ) {
+      return item;
+    }
+  }
+  return null;
 }
 
 /**

@@ -11,10 +11,21 @@ import {
   upsertPersistedHistoryEntry,
 } from '../constants/defaults';
 import { APP_VERSION, bumpBase10Version, compareVersions } from '../constants/version';
+import {
+  MINI_RECORDING_PILL_HEIGHT,
+  MINI_RECORDING_PILL_WIDTH,
+  computeInitialRecordingPillPosition,
+} from '../components/RecordingOverlay';
+import {
+  findTextAnnotationAtPoint,
+  getTextAnnotationBounds,
+  getTextAnnotationFontSize,
+} from './annotationRenderer';
 import { formatColorValue, hexToRgb, isLightColor, rgbToHex } from './color';
 import {
   clampRectToViewport,
   computeFloatingToolbarPosition,
+  computePinResizeByHandle,
   findTopmostWindowAtPoint,
   logicalToPhysicalRect,
   normalizeRect,
@@ -511,4 +522,192 @@ test('Tauri v2 client resources, binary icons, capabilities, workflow, and versi
   assert.ok(workflowYml.includes('node scripts/bump-version.mjs advance'));
   assert.equal('esbuild' in (pkg.devDependencies || {}), false);
   assert.ok(cargoToml.includes('tauri-plugin-single-instance'));
+
+  // 6. 后台 F1 双引擎热键（主 UI 线程 RegisterHotKey + 无锁 WH_KEYBOARD_LL 钩子 + Win32 前台激活）静态完整性校验
+  const libRs = fs.readFileSync(path.join(root, 'src-tauri/src/lib.rs'), 'utf8');
+  assert.ok(
+    libRs.includes('apply_global_shortcuts_on_main_thread') &&
+      libRs.includes('app.run_on_main_thread'),
+    'lib.rs must marshal RegisterHotKey onto main Win32 UI thread to avoid Error 1408'
+  );
+  assert.ok(
+    libRs.includes('snaplite:overlay-activate') &&
+      libRs.includes('activate_overlay_window'),
+    'lib.rs must force Win32 foreground activation and direct WebView2 CustomEvent wakeup'
+  );
+  const winRs = fs.readFileSync(
+    path.join(root, 'src-tauri/src/platform/windows.rs'),
+    'utf8'
+  );
+  assert.ok(
+    winRs.includes('WH_KEYBOARD_LL') &&
+      winRs.includes('SetWindowsHookExW') &&
+      winRs.includes('force_activate_win32_overlay'),
+    'windows.rs must provide lock-free WH_KEYBOARD_LL fallback hook and foreground-lock breakthrough'
+  );
+
+  // 7. 真机实测 6 项体验加固静态契约校验（防震动 / 贴图四周缩放 / 静默可点停止 / 无描边文字 / 托盘启动提示 / 快捷键录制防误触）
+  assert.ok(
+    winRs.includes('DWMWA_TRANSITIONS_FORCEDISABLED') &&
+      libRs.includes('present_prepared_overlay'),
+    'Overlay must disable DWM transition animations and wait for first frame paint before show'
+  );
+  assert.ok(
+    winRs.includes('compute_pin_drag_resize') &&
+      winRs.includes('WM_SETCURSOR') &&
+      winRs.includes('IDC_SIZENWSE_ID'),
+    'Native Win32 pin window must support 8-direction edge/corner hit-test cursors and proportional drag resizing'
+  );
+  assert.ok(
+    libRs.includes('set_overlay_recording_pill_mode') &&
+      libRs.includes('snaplite://stop-recording'),
+    'Desktop recording must use clickable mini-pill or silent hidden mode and support F2 hotkey stop'
+  );
+  assert.ok(
+    winRs.includes('spawn_win32_tray_startup_toast') &&
+      libRs.includes('show_tray_startup_notice'),
+    'Desktop startup into system tray must display non-activating ready toast'
+  );
+  assert.ok(
+    libRs.includes('ignore_shortcuts_until_ms') &&
+      libRs.includes('set_shortcut_recording'),
+    'Shortcut recording must synchronously suspend global hotkeys with post-capture cooldown guard'
+  );
+
+  const annSrc = fs.readFileSync(
+    path.join(root, 'src/utils/annotationRenderer.ts'),
+    'utf8'
+  );
+  assert.equal(
+    annSrc.includes('strokeText('),
+    false,
+    'Text annotation renderer must not apply ugly dark strokeText halo'
+  );
 });
+
+test('pin 8-direction edge/corner resize scales proportionally while anchoring opposite edge', () => {
+  const startPos = { x: 200, y: 150 };
+  const naturalSize = { width: 400, height: 200 };
+
+  // 右下角拖拽放大 (+100px 宽, +50px 高) -> 等比 1.25x，左上角锚点 (200, 150) 保持不动
+  const se = computePinResizeByHandle({
+    startPos,
+    startScale: 1,
+    naturalSize,
+    handle: 'se',
+    dx: 100,
+    dy: 50,
+  });
+  assert.equal(se.scale, 1.25);
+  assert.deepEqual(se, { scale: 1.25, x: 200, y: 150, width: 500, height: 250 });
+
+  // 左上角向左上方拖拽 (-80px, -40px) -> 等比放大 1.2x，右下角锚点 (600, 350) 保持不动
+  const nw = computePinResizeByHandle({
+    startPos,
+    startScale: 1,
+    naturalSize,
+    handle: 'nw',
+    dx: -80,
+    dy: -40,
+  });
+  assert.equal(nw.scale, 1.2);
+  assert.deepEqual(nw, { scale: 1.2, x: 120, y: 110, width: 480, height: 240 });
+
+  // 左侧单边向右收缩 (+100px) -> 等比缩小至 0.75x，右侧边 x=600 与垂直中心 y=250 对齐
+  const west = computePinResizeByHandle({
+    startPos,
+    startScale: 1,
+    naturalSize,
+    handle: 'w',
+    dx: 100,
+    dy: 0,
+  });
+  assert.equal(west.scale, 0.75);
+  assert.deepEqual(west, { scale: 0.75, x: 300, y: 175, width: 300, height: 150 });
+
+  // 上边缘向上拉伸 (-50px) -> 高度从 200 -> 250 (1.25x)，底边 y=350 与水平中心 x=400 对齐
+  const north = computePinResizeByHandle({
+    startPos,
+    startScale: 1,
+    naturalSize,
+    handle: 'n',
+    dx: 0,
+    dy: -50,
+  });
+  assert.equal(north.scale, 1.25);
+  assert.deepEqual(north, { scale: 1.25, x: 150, y: 100, width: 500, height: 250 });
+});
+
+test('committed text annotation bounds and hit-testing locate multi-line CJK/Latin text for re-selection and editing', () => {
+  const item1 = {
+    id: 'txt_1',
+    tool: 'text' as const,
+    color: '#EF4444',
+    strokeWidth: 4,
+    start: { x: 120, y: 80 },
+    end: { x: 120, y: 80 },
+    text: 'SnapLite 批注\n第二行测试',
+  };
+  const item2 = {
+    id: 'txt_2',
+    tool: 'text' as const,
+    color: '#0EA5E9',
+    strokeWidth: 2,
+    start: { x: 130, y: 86 },
+    end: { x: 130, y: 86 },
+    text: '顶层文字',
+  };
+
+  assert.equal(getTextAnnotationFontSize(4), 22);
+  const bounds1 = getTextAnnotationBounds(item1);
+  assert.equal(bounds1.x, 116);
+  assert.equal(bounds1.y, 77);
+  assert.ok(bounds1.width > 80);
+  assert.ok(bounds1.height > 40);
+
+  // 重叠区域优先命中后绘制的顶层文字（倒序命中测试）
+  const hitTop = findTextAnnotationAtPoint(140, 92, [item1, item2]);
+  assert.equal(hitTop?.id, 'txt_2');
+
+  // 第二行位置仅命中 item1
+  const hitSecondLine = findTextAnnotationAtPoint(
+    140,
+    77 + bounds1.height - 4,
+    [item1, item2]
+  );
+  assert.equal(hitSecondLine?.id, 'txt_1');
+
+  // 远离文字区域返回 null
+  assert.equal(findTextAnnotationAtPoint(20, 20, [item1, item2]), null);
+});
+
+test('minimal recording pill stays outside recorded region and clamps within screen bounds', () => {
+  // 常规中部选区：迷你停止胶囊置于选区右下外侧，绝不侵入录制画面
+  const midRect = { x: 200, y: 150, width: 500, height: 300 };
+  const posBelow = computeInitialRecordingPillPosition(
+    midRect,
+    MINI_RECORDING_PILL_WIDTH,
+    MINI_RECORDING_PILL_HEIGHT,
+    1440,
+    900
+  );
+  assert.ok(
+    posBelow.y >= midRect.y + midRect.height,
+    'Pill should sit below recorded region when bottom space is available'
+  );
+
+  // 贴近屏幕底部的选区：迷你停止胶囊自动翻转至选区上方外侧
+  const bottomRect = { x: 200, y: 560, width: 500, height: 320 };
+  const posAbove = computeInitialRecordingPillPosition(
+    bottomRect,
+    MINI_RECORDING_PILL_WIDTH,
+    MINI_RECORDING_PILL_HEIGHT,
+    1440,
+    900
+  );
+  assert.ok(
+    posAbove.y + MINI_RECORDING_PILL_HEIGHT <= bottomRect.y,
+    'Pill should flip above recorded region near screen bottom'
+  );
+});
+
