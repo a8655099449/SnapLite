@@ -392,7 +392,11 @@ test('Tauri v2 client resources, binary icons, capabilities, workflow, and versi
     false,
     'Workflow must dynamically read package.json version instead of hardcoding v0.1.2'
   );
-  assert.ok(workflowYml.includes('Test-Path "package-lock.json"'));
+  assert.ok(
+    workflowYml.includes('npm install --no-audit --no-fund') &&
+      !workflowYml.includes('npm ci'),
+    'Workflow must avoid npm ci with cross-platform Linux lockfiles (npm/cli#4828)'
+  );
   assert.ok(workflowYml.includes('node scripts/bump-version.mjs advance'));
   assert.equal('esbuild' in (pkg.devDependencies || {}), false);
   assert.ok(cargoToml.includes('tauri-plugin-single-instance'));
