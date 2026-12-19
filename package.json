@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/core.test.ts",
+    "test": "tsx --test src/utils/core.test.ts scripts/bump-version.test.ts",
     "icons:tauri": "node scripts/generate-tauri-icons.mjs"
   },
   "dependencies": {
@@ -24,7 +24,6 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.1",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",

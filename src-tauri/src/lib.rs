@@ -97,7 +97,7 @@ pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
                 windows,
                 intent: intent.to_string(),
             });
-        }
+        };
     }
 
     if let Some(overlay) = app.get_webview_window("capture-overlay") {
@@ -287,7 +287,7 @@ fn apply_global_shortcuts(
 
     if let Ok(mut guard) = state.active_shortcuts.lock() {
         *guard = next;
-    }
+    };
     Ok(())
 }
 
@@ -454,6 +454,13 @@ pub fn run() {
         .build();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(shortcut_plugin)
         .manage(native_state)

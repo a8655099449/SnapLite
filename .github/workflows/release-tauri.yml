@@ -1,16 +1,14 @@
 name: Build & Release SnapLite Desktop (Tauri v2)
 
 on:
-  workflow_dispatch:
-    inputs:
-      publish_release:
-        description: '同时发布到 GitHub Releases（不勾选则仅生成 Actions 安装包产物供直接下载）'
-        required: false
-        default: false
-        type: boolean
   push:
-    tags:
-      - 'v*'
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - 'CHANGELOG.md'
+      - 'README.md'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -18,7 +16,10 @@ permissions:
 jobs:
   build-windows:
     name: Build Windows x64 (NSIS .exe & .msi)
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip ci]')
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.pkg.outputs.version }}
 
     steps:
       - name: Checkout repository
@@ -28,6 +29,18 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 22
+
+      - name: Read current version from package.json
+        id: pkg
+        shell: pwsh
+        run: |
+          $ver = node scripts/bump-version.mjs current
+          $ver = $ver.Trim()
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            throw "Failed to read version from package.json"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Building SnapLite v$ver"
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -74,7 +87,6 @@ jobs:
       - name: Build Tauri Windows installers (.exe & .msi)
         shell: pwsh
         run: |
-          cargo tauri icon src-tauri/icons/icon.png
           cargo tauri build
 
       - name: Collect installers & generate SHA-256 checksums
@@ -112,15 +124,81 @@ jobs:
             dist-installers/*.msi
             dist-installers/SHA256SUMS.txt
 
+  release:
+    name: Publish GitHub Release & Bump Next Version
+    needs: build-windows
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Download Windows installer artifacts
+        uses: actions/download-artifact@v6
+        with:
+          name: SnapLite-Windows-x64-Installers
+          path: dist-installers
+
+      - name: Prepare release tag & release notes body
+        id: meta
+        run: |
+          VERSION="$(node scripts/bump-version.mjs current)"
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          DOC_PATH="docs/releases/v${VERSION}.md"
+          if [ -f "$DOC_PATH" ]; then
+            {
+              cat "$DOC_PATH"
+              echo ""
+              echo "### SHA-256 Checksums"
+              echo '```text'
+              cat dist-installers/SHA256SUMS.txt
+              echo '```'
+            } > release-body.md
+          else
+            cp dist-installers/SHA256SUMS.txt release-body.md
+          fi
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.2' }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: SnapLite ${{ steps.meta.outputs.tag }}
           draft: false
           prerelease: false
-          body_path: dist-installers/SHA256SUMS.txt
+          body_path: release-body.md
           files: |
             dist-installers/*.exe
             dist-installers/*.msi
             dist-installers/SHA256SUMS.txt
+
+      - name: Archive CHANGELOG & bump to next base-10 version
+        if: github.ref == 'refs/heads/main'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          PREV_VER="$(node scripts/bump-version.mjs current)"
+          node scripts/bump-version.mjs advance
+          NEXT_VER="$(node scripts/bump-version.mjs current)"
+
+          git add package.json src-tauri/Cargo.toml src-tauri/tauri.conf.json src/constants/version.ts CHANGELOG.md docs/releases/
+          if git diff --cached --quiet; then
+            echo "No version changes to commit"
+            exit 0
+          fi
+
+          git commit -m "chore(release): 归档 v${PREV_VER} 更新记录并开启下一版本 v${NEXT_VER} [skip ci]"
+          git pull --rebase origin main
+          git push origin HEAD:main

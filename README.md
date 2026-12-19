@@ -47,4 +47,4 @@ cargo tauri build
 ## GitHub Actions 云端一键打包
 
 仓库已内置 [`.github/workflows/release-tauri.yml`](.github/workflows/release-tauri.yml)：
-- 在 GitHub 仓库的 **Actions** 页面点击 **Run workflow**（完成后直接在页面底部 **Artifacts** 下载 `.exe` 与 `.msi` 安装包，或勾选 `publish_release` 一键发布到 Releases），也可推送 `v*` 标签（如 `git tag v0.1.2 && git push origin v0.1.2`）自动触发发布。
+- 推送代码到 `main` 分支（或手动点击 **Run workflow**）即可自动编译 Windows `.exe` / `.msi` 安装包、读取 `docs/releases/v<当前>.md` 发布 GitHub Release，并在发布成功后按逢 10 进 1 规则自动归档 `CHANGELOG.md`、推进下一开发版本号并预建下一版更新记录模板。

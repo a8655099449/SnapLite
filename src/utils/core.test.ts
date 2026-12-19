@@ -382,5 +382,18 @@ test('Tauri v2 client resources, binary icons, capabilities, workflow, and versi
     false,
     'Workflow must not use cache: npm because AI Studio exports omit package-lock.json'
   );
+  assert.equal(
+    workflowYml.includes('cargo tauri icon'),
+    false,
+    'Workflow must not overwrite generated multi-layer Win32 DIB icon.ico'
+  );
+  assert.equal(
+    workflowYml.includes("'v0.1.2'"),
+    false,
+    'Workflow must dynamically read package.json version instead of hardcoding v0.1.2'
+  );
   assert.ok(workflowYml.includes('Test-Path "package-lock.json"'));
+  assert.ok(workflowYml.includes('node scripts/bump-version.mjs advance'));
+  assert.equal('esbuild' in (pkg.devDependencies || {}), false);
+  assert.ok(cargoToml.includes('tauri-plugin-single-instance'));
 });

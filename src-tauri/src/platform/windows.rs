@@ -515,7 +515,7 @@ unsafe extern "system" fn pin_window_proc(
                     if let Ok(mut st) = arc.lock() {
                         st.pos_x = rect.left;
                         st.pos_y = rect.top;
-                    }
+                    };
                 }
             }
             0
@@ -537,7 +537,7 @@ unsafe extern "system" fn pin_window_proc(
                         drop(st);
                         DestroyWindow(hwnd);
                     }
-                }
+                };
             }
             0
         }
@@ -562,7 +562,7 @@ unsafe extern "system" fn pin_window_proc(
                         st.scale = (st.scale + step * 0.1).clamp(0.25, 3.5);
                     }
                     repaint_layered_pin(hwnd, &st);
-                }
+                };
             }
             0
         }
@@ -572,7 +572,7 @@ unsafe extern "system" fn pin_window_proc(
                 if let Ok(st) = arc.lock() {
                     sync_pin_click_through_style(hwnd, st.click_through);
                     repaint_layered_pin(hwnd, &st);
-                }
+                };
             }
             0
         }
