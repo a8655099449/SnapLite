@@ -10,6 +10,8 @@ export interface CaptureFrame {
   width: number;
   height: number;
   scaleFactor: number;
+  originX?: number;
+  originY?: number;
   capturedAt: number;
 }
 
@@ -60,6 +62,11 @@ export interface ShortcutConfig {
   quickPinClipboard: string;
   startRegionRecord: string;
   togglePinsVisibility: string;
+}
+
+export interface ShortcutRegistrationStatus {
+  ok: boolean;
+  errors: Partial<Record<keyof ShortcutConfig, string>>;
 }
 
 export type AnnotationTool =

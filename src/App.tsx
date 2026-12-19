@@ -26,10 +26,15 @@ import {
 import { RecordingResultModal } from './components/RecordingResultModal';
 import { SettingsModal } from './components/SettingsModal';
 import {
+  HISTORY_STORAGE_KEY,
+  SETTINGS_STORAGE_KEY,
+  clearPersistedHistory,
   loadPersistedHistory,
   loadPersistedSettings,
-  savePersistedHistory,
+  removePersistedHistoryByFilePath,
+  removePersistedHistoryEntry,
   savePersistedSettings,
+  upsertPersistedHistoryEntry,
 } from './constants/defaults';
 import { APP_NAME, APP_VERSION } from './constants/version';
 import type {
@@ -56,6 +61,10 @@ import {
   getSimulatedDesktopWindows,
   renderSimulatedDesktopToCanvas,
 } from './utils/desktopSceneRenderer';
+import {
+  logicalToPhysicalRect,
+  normalizeWindowsToLogical,
+} from './utils/geometry';
 import { formatFileNameFromTemplate } from './utils/naming';
 import { matchesShortcut } from './utils/shortcuts';
 import { scheduleStartupUpdateCheck } from './utils/updater';
@@ -77,6 +86,7 @@ interface ActiveRecordingState {
 export default function App() {
   const isDesktopRuntime = isTauriDesktopRuntime();
   const isOverlayWindow = isDesktopRuntime && isTauriOverlayWindow();
+  const isDesktopMainWindow = isDesktopRuntime && !isOverlayWindow;
 
   const [settings, setSettings] = useState<AppSettings>(() => loadPersistedSettings());
   const [history, setHistory] = useState<HistoryEntry[]>(() => loadPersistedHistory());
@@ -89,7 +99,7 @@ export default function App() {
   }>({ open: false, intent: 'capture' });
 
   const [capturableWindows, setCapturableWindows] = useState<WindowRectInfo[]>(() =>
-    getSimulatedDesktopWindows(window.innerWidth, window.innerHeight)
+    isDesktopRuntime ? [] : getSimulatedDesktopWindows(window.innerWidth, window.innerHeight)
   );
   const [customScreenFrame, setCustomScreenFrame] = useState<HTMLImageElement | null>(null);
 
@@ -102,12 +112,21 @@ export default function App() {
   const [settingsModal, setSettingsModal] = useState<{
     open: boolean;
     tab: SettingsTabId;
-  }>({ open: false, tab: 'general' });
+  }>({ open: isDesktopMainWindow, tab: 'general' });
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const desktopCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const seqCounterRef = useRef<number>(1);
+  const overlayDisplayMetaRef = useRef<{
+    originX: number;
+    originY: number;
+    scaleFactor: number;
+  }>({
+    originX: 0,
+    originY: 0,
+    scaleFactor: 1,
+  });
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -119,9 +138,11 @@ export default function App() {
     }, 2600);
   }, []);
 
-  // 同步明暗主题到 <html> 并持久化设置
+  // 同步明暗主题到 <html>，且仅在主控窗 / Web 预览中持久化用户配置（避免覆盖层窗口反向写回旧配置）
   useEffect(() => {
-    savePersistedSettings(settings);
+    if (!isOverlayWindow) {
+      savePersistedSettings(settings);
+    }
 
     const resolveDark = () => {
       if (settings.theme === 'dark') return true;
@@ -150,20 +171,64 @@ export default function App() {
     return () => mq?.removeEventListener?.('change', applyTheme);
   }, [settings, isOverlayWindow]);
 
-  // 持久化历史记录
+  // 跨窗口实时同步历史记录与偏好设置（监听 Tauri 广播事件、storage 变更与窗口唤醒焦点）
   useEffect(() => {
-    savePersistedHistory(history);
-  }, [history]);
+    const syncFromStorage = () => {
+      setHistory(loadPersistedHistory());
+      if (isOverlayWindow) {
+        setSettings(loadPersistedSettings());
+      }
+    };
 
-  // 注册 Web 模拟桌面 Canvas 数据源给 captureBridge
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || e.key === HISTORY_STORAGE_KEY) {
+        setHistory(loadPersistedHistory());
+      }
+      if (!e.key || e.key === SETTINGS_STORAGE_KEY) {
+        setSettings(loadPersistedSettings());
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncFromStorage();
+      }
+    };
+
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('focus', syncFromStorage);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    let unlistenHistory: (() => void) | null = null;
+    if (isDesktopRuntime) {
+      void listenTauriEvent('snaplite://history-updated', () => {
+        setHistory(loadPersistedHistory());
+      }).then((fn) => {
+        unlistenHistory = fn;
+      });
+    }
+
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('focus', syncFromStorage);
+      document.removeEventListener('visibilitychange', onVisibility);
+      unlistenHistory?.();
+    };
+  }, [isDesktopRuntime, isOverlayWindow]);
+
+  // 仅主窗口同步全局快捷键与托盘行为（彻底消除 capture-overlay 双窗竞态）
   useEffect(() => {
-    registerWebDesktopCanvasSource(() => desktopCanvasRef.current);
+    if (!isDesktopRuntime) {
+      registerWebDesktopCanvasSource(() => desktopCanvasRef.current);
+    }
+    if (isOverlayWindow) return;
     void captureBridge.registerGlobalShortcuts(settings.shortcuts);
     void captureBridge.setCloseToTray(settings.closeToTray);
-  }, [settings.shortcuts, settings.closeToTray]);
+  }, [isDesktopRuntime, isOverlayWindow, settings.shortcuts, settings.closeToTray]);
 
-  // 启动延迟 3s 单次更新检查（默认关闭，仅当用户开启时生效，且受 24h 冷却保护）
+  // 启动延迟 3s 单次更新检查（仅主窗口/Web 执行，默认关闭，且受 24h 冷却保护）
   useEffect(() => {
+    if (isOverlayWindow) return;
     return scheduleStartupUpdateCheck(
       settings.autoCheckUpdates,
       settings.githubRepo,
@@ -173,10 +238,15 @@ export default function App() {
         }
       }
     );
-  }, [settings.autoCheckUpdates, settings.githubRepo, showToast]);
+  }, [isOverlayWindow, settings.autoCheckUpdates, settings.githubRepo, showToast]);
 
-  // 绘制高质量模拟桌面画布（10fps 轻量节流刷新，既保证 GIF/MP4 录制具备真实动态画面，又不占用多余 CPU）
+  // 绘制桌面底图画布：
+  // - 桌面端 main 设置窗：完全跳过挂载与绘制循环（0 CPU / 低内存常驻托盘）
+  // - 桌面端 capture-overlay 覆盖层：仅在收到屏幕快照帧或尺寸变化时单次绘制，不跑定时器
+  // - Web / AI Studio 沙箱预览模式：保持 10fps 轻量模拟桌面刷新以支持动态 GIF/MP4 录制演示
   useEffect(() => {
+    if (isDesktopMainWindow) return;
+
     const drawFrame = () => {
       const canvas = desktopCanvasRef.current;
       if (!canvas) return;
@@ -195,39 +265,46 @@ export default function App() {
       ctx.save();
       ctx.scale(dpr, dpr);
       if (customScreenFrame) {
-        ctx.fillStyle = isDarkResolved ? '#0b101b' : '#e5ecf5';
-        ctx.fillRect(0, 0, vw, vh);
+        ctx.clearRect(0, 0, vw, vh);
         ctx.drawImage(customScreenFrame, 0, 0, vw, vh);
-      } else {
+      } else if (!isDesktopRuntime) {
         renderSimulatedDesktopToCanvas(ctx, {
           width: vw,
           height: vh,
           dark: isDarkResolved,
           tickMs: performance.now(),
         });
+      } else {
+        ctx.clearRect(0, 0, vw, vh);
       }
       ctx.restore();
     };
 
     drawFrame();
-    const timer = window.setInterval(drawFrame, 100);
+    const timer = !isDesktopRuntime ? window.setInterval(drawFrame, 100) : null;
     const onResize = () => {
-      setCapturableWindows(getSimulatedDesktopWindows(window.innerWidth, window.innerHeight));
+      if (!isDesktopRuntime) {
+        setCapturableWindows(getSimulatedDesktopWindows(window.innerWidth, window.innerHeight));
+      }
       drawFrame();
     };
     window.addEventListener('resize', onResize);
     return () => {
-      window.clearInterval(timer);
+      if (timer !== null) {
+        window.clearInterval(timer);
+      }
       window.removeEventListener('resize', onResize);
     };
-  }, [isDarkResolved, customScreenFrame]);
+  }, [isDesktopMainWindow, isDesktopRuntime, isDarkResolved, customScreenFrame]);
 
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
   }, []);
 
   const appendHistory = useCallback((entry: HistoryEntry) => {
-    setHistory((prev) => [entry, ...prev].slice(0, 30));
+    const merged = upsertPersistedHistoryEntry(entry);
+    setHistory(merged);
+    void captureBridge.notifyHistoryUpdated();
   }, []);
 
   const openCaptureOverlay = useCallback(
@@ -248,17 +325,39 @@ export default function App() {
     [recordingState, isDesktopRuntime, isOverlayWindow, customScreenFrame]
   );
 
-  // Tauri 桌面端暖覆盖层窗口 (?overlay=1) 接收预抓取的全屏快照与窗口列表并瞬时展开选区
+  // Tauri 桌面端暖覆盖层窗口 (?overlay=1 / label=capture-overlay) 接收预抓取的全屏快照与高分屏窗口列表
   useEffect(() => {
     if (!isDesktopRuntime || !isOverlayWindow) return;
 
     const loadPrepared = async (fallbackIntent: 'capture' | 'record' = 'capture') => {
+      setSettings(loadPersistedSettings());
       const prepared = await captureBridge.consumePreparedOverlay();
       if (!prepared) return;
+
+      const originX = prepared.frame.originX ?? 0;
+      const originY = prepared.frame.originY ?? 0;
+      const effectiveScale =
+        prepared.frame.width > 0 && window.innerWidth > 0
+          ? prepared.frame.width / window.innerWidth
+          : prepared.frame.scaleFactor || window.devicePixelRatio || 1;
+
+      overlayDisplayMetaRef.current = {
+        originX,
+        originY,
+        scaleFactor: effectiveScale,
+      };
+
+      const logicalWindows = normalizeWindowsToLogical(
+        prepared.windows,
+        originX,
+        originY,
+        effectiveScale
+      );
+
       const img = new Image();
       img.onload = () => {
         setCustomScreenFrame(img);
-        setCapturableWindows(prepared.windows);
+        setCapturableWindows(logicalWindows);
         setCaptureOverlayState({
           open: true,
           intent: prepared.intent === 'record' ? 'record' : fallbackIntent,
@@ -284,15 +383,19 @@ export default function App() {
   const createPinFromDataUrl = useCallback(
     async (dataUrl: string, rect: CaptureRect, addToHistory = true) => {
       const seq = seqCounterRef.current++;
+      const meta = overlayDisplayMetaRef.current;
+      const nativePinRect = isOverlayWindow
+        ? logicalToPhysicalRect(rect, meta.originX, meta.originY, meta.scaleFactor)
+        : rect;
       const title = formatFileNameFromTemplate(settings.namingTemplate, {
         type: 'Pin',
-        width: rect.width,
-        height: rect.height,
+        width: nativePinRect.width,
+        height: nativePinRect.height,
         seq,
       });
       const { pinId } = await captureBridge.pinImage({
         dataUrl,
-        rect,
+        rect: nativePinRect,
         opacity: 1,
         scale: 1,
       });
@@ -449,9 +552,22 @@ export default function App() {
 
   const launchRecordingSession = useCallback(
     async (stateSnapshot: ActiveRecordingState) => {
+      const meta = overlayDisplayMetaRef.current;
+      const nativeRecordRect = isOverlayWindow
+        ? logicalToPhysicalRect(
+            stateSnapshot.rect,
+            meta.originX,
+            meta.originY,
+            meta.scaleFactor
+          )
+        : stateSnapshot.rect;
+      if (isOverlayWindow) {
+        // 录制进行中开启覆盖层鼠标穿透，确保用户可正常点击操作选框下方的真实窗口
+        void captureBridge.setOverlayClickThrough(true);
+      }
       const { sessionId } = await captureBridge.startRecording({
         mode: stateSnapshot.mode,
-        rect: stateSnapshot.rect,
+        rect: nativeRecordRect,
         fps: stateSnapshot.fps,
         showCursor: stateSnapshot.showCursor,
         recordAudio: stateSnapshot.mode === 'mp4' ? stateSnapshot.recordAudio : false,
@@ -470,7 +586,7 @@ export default function App() {
           : null
       );
     },
-    [settings.defaultSaveDir]
+    [isOverlayWindow, settings.defaultSaveDir]
   );
 
   const handleStartRecordingClick = useCallback(() => {
@@ -538,6 +654,9 @@ export default function App() {
     if (!recordingState?.sessionId) return;
     const current = recordingState;
     setRecordingState(null);
+    if (isOverlayWindow) {
+      void captureBridge.setOverlayClickThrough(false);
+    }
     const summary = await captureBridge.stopRecording(current.sessionId!);
     const width = summary.width ?? current.rect.width;
     const height = summary.height ?? current.rect.height;
@@ -578,7 +697,7 @@ export default function App() {
       previewUrl: summary.previewUrl ?? '',
       filePath: summary.filePath,
     });
-  }, [recordingState, settings.namingTemplate, appendHistory]);
+  }, [recordingState, isOverlayWindow, settings.namingTemplate, appendHistory]);
 
   const handleDiscardRecording = useCallback(async () => {
     if (recordingState?.sessionId) {
@@ -590,12 +709,13 @@ export default function App() {
     }
     setRecordingState(null);
     if (isOverlayWindow) {
+      void captureBridge.setOverlayClickThrough(false);
       void captureBridge.hideCaptureOverlay();
     }
     showToast('已放弃本次选框录制');
   }, [recordingState, isOverlayWindow, showToast]);
 
-  // Tauri 桌面端主窗口监听系统级全局快捷键事件（F3 快速贴图 / Shift+F3 显隐原生贴图）
+  // Tauri 桌面端主窗口监听系统级全局快捷键回退事件（F3 历史贴图回退 / Shift+F3 显隐原生贴图）
   useEffect(() => {
     if (!isDesktopRuntime || isOverlayWindow) return;
     let unlisten: (() => void) | null = null;
@@ -608,7 +728,8 @@ export default function App() {
           return next;
         });
       } else if (action === 'quick-pin') {
-        const latestShot = history.find((h) => h.kind !== 'mp4' && h.previewUrl);
+        const latestHistory = loadPersistedHistory();
+        const latestShot = latestHistory.find((h) => h.kind !== 'mp4' && h.previewUrl);
         if (latestShot) {
           void createPinFromDataUrl(
             latestShot.previewUrl,
@@ -620,16 +741,6 @@ export default function App() {
             },
             false
           );
-        } else {
-          void captureBridge
-            .captureScreen({ x: 180, y: 140, width: 560, height: 360 })
-            .then((frame) => {
-              void createPinFromDataUrl(
-                frame.dataUrl,
-                { x: 180, y: 140, width: frame.width, height: frame.height },
-                true
-              );
-            });
         }
       }
     }).then((fn) => {
@@ -639,10 +750,11 @@ export default function App() {
     return () => {
       unlisten?.();
     };
-  }, [isDesktopRuntime, isOverlayWindow, history, createPinFromDataUrl, showToast]);
+  }, [isDesktopRuntime, isOverlayWindow, createPinFromDataUrl, showToast]);
 
-  // 全局键盘快捷键监听（模拟桌面端 F1 截图、F2 录制、F3 快速贴图、Shift+F3 显隐贴图）
+  // Web 预览模式全局键盘快捷键监听（桌面端已由 Rust tauri-plugin-global-shortcut 系统级接管）
   useEffect(() => {
+    if (isDesktopRuntime) return;
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inEditable =
@@ -729,6 +841,93 @@ export default function App() {
 
   const clickThroughPinsCount = pins.filter((p) => p.clickThrough).length;
 
+  // 桌面端 main 窗口：仅渲染纯设置与历史中心（不挂载模拟桌面 Canvas，仅右键托盘「偏好设置...」时显示）
+  if (isDesktopMainWindow) {
+    return (
+      <div className="relative h-screen w-screen overflow-hidden bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100">
+        <SettingsModal
+          standalone
+          activeTab={settingsModal.tab}
+          onSelectTab={(tab) => setSettingsModal({ open: true, tab })}
+          settings={settings}
+          onUpdateSettings={updateSettings}
+          history={history}
+          onRePinHistory={(entry) => {
+            if (!entry.previewUrl && !entry.thumbnailUrl) return;
+            void createPinFromDataUrl(
+              entry.previewUrl || entry.thumbnailUrl,
+              {
+                x: 160,
+                y: 120,
+                width: entry.width,
+                height: entry.height,
+              },
+              false
+            );
+          }}
+          onCopyHistory={async (entry) => {
+            const src = entry.previewUrl || entry.thumbnailUrl;
+            if (!src.startsWith('data:')) {
+              showToast('已复制该条目信息');
+              return;
+            }
+            const ok = await captureBridge.copyImageToClipboard(dataUrlToUint8Array(src));
+            showToast(ok ? '已从历史记录复制图像到剪贴板' : '复制图像失败，请尝试导出');
+          }}
+          onExportHistory={async (entry) => {
+            const src = entry.previewUrl || entry.thumbnailUrl;
+            if (!src) return;
+            let bytes: Uint8Array;
+            if (src.startsWith('data:')) {
+              bytes = dataUrlToUint8Array(src);
+            } else {
+              const resp = await fetch(src);
+              bytes = new Uint8Array(await resp.arrayBuffer());
+            }
+            const saved = await captureBridge.saveMediaFile({
+              bytes,
+              defaultName: entry.title,
+              ext: entry.ext,
+            });
+            if (saved.saved) {
+              showToast(`已导出 ${saved.path ?? entry.title}`);
+            }
+          }}
+          onDeleteHistoryItem={(id) => {
+            const next = removePersistedHistoryEntry(id);
+            setHistory(next);
+            void captureBridge.notifyHistoryUpdated();
+          }}
+          onClearHistory={() => {
+            clearPersistedHistory();
+            setHistory([]);
+            void captureBridge.notifyHistoryUpdated();
+            showToast('已清空全部历史记录');
+          }}
+          onTriggerCaptureFromEmpty={() => {
+            void captureBridge.hideCurrentWindow();
+            void openCaptureOverlay('capture');
+          }}
+          onHideToTray={() => {
+            void captureBridge.hideCurrentWindow();
+          }}
+          onNotify={showToast}
+        />
+
+        {toastMessage && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="snaplite-toast"
+            className="pointer-events-none fixed bottom-5 left-5 z-50 rounded-lg border border-slate-300/80 bg-white/95 px-3.5 py-2 text-xs font-medium text-slate-800 shadow-lg backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/95 dark:text-slate-100"
+          >
+            {toastMessage}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div
       className={`relative h-screen w-screen overflow-hidden ${
@@ -737,7 +936,7 @@ export default function App() {
           : 'bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100'
       }`}
     >
-      {/* 1. 顶部极简三区导航栏（仅主控窗与 Web 预览显示，全屏截图覆盖层窗口不渲染） */}
+      {/* 1. 顶部极简三区导航栏（仅 Web 预览显示，全屏截图覆盖层窗口不渲染） */}
       {!isOverlayWindow && (
       <header className="relative z-20 flex h-12 items-center justify-between gap-8 border-b border-slate-200/90 bg-white/90 px-6 backdrop-blur-md dark:border-slate-800/90 dark:bg-slate-900/90">
         {/* Zone 1: 单一品牌词标 */}
@@ -1120,9 +1319,9 @@ export default function App() {
             }
           }}
           onDiscard={(res) => {
-            setHistory((prev) =>
-              prev.filter((h) => h.filePath !== res.filePath)
-            );
+            const next = removePersistedHistoryByFilePath(res.filePath);
+            setHistory(next);
+            void captureBridge.notifyHistoryUpdated();
             setRecordingResult(null);
             if (isOverlayWindow) {
               void captureBridge.hideCaptureOverlay();
@@ -1132,7 +1331,7 @@ export default function App() {
         />
       )}
 
-      {/* 7. 主控设置与历史中心（关闭时模拟隐藏到系统托盘） */}
+      {/* 7. Web 预览设置与历史中心（关闭时模拟隐藏到系统托盘） */}
       {settingsModal.open && (
         <SettingsModal
           activeTab={settingsModal.tab}
@@ -1182,11 +1381,15 @@ export default function App() {
               showToast(`已导出 ${saved.path ?? entry.title}`);
             }
           }}
-          onDeleteHistoryItem={(id) =>
-            setHistory((prev) => prev.filter((item) => item.id !== id))
-          }
+          onDeleteHistoryItem={(id) => {
+            const next = removePersistedHistoryEntry(id);
+            setHistory(next);
+            void captureBridge.notifyHistoryUpdated();
+          }}
           onClearHistory={() => {
+            clearPersistedHistory();
             setHistory([]);
+            void captureBridge.notifyHistoryUpdated();
             showToast('已清空全部历史记录');
           }}
           onTriggerCaptureFromEmpty={() => void openCaptureOverlay('capture')}

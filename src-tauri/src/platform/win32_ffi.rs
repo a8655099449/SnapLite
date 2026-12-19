@@ -12,6 +12,8 @@ pub type HBRUSH = isize;
 pub type HGLOBAL = isize;
 pub type HINSTANCE = isize;
 pub type HANDLE = isize;
+pub type HMENU = isize;
+pub type HKEY = isize;
 pub type WPARAM = usize;
 pub type LPARAM = isize;
 pub type LRESULT = isize;
@@ -28,6 +30,8 @@ pub const SM_XVIRTUALSCREEN: i32 = 76;
 pub const SM_YVIRTUALSCREEN: i32 = 77;
 pub const SM_CXVIRTUALSCREEN: i32 = 78;
 pub const SM_CYVIRTUALSCREEN: i32 = 79;
+
+pub const LOGPIXELSX: i32 = 88;
 
 pub const BI_RGB: DWORD = 0;
 pub const DIB_RGB_COLORS: UINT = 0;
@@ -76,6 +80,21 @@ pub const WM_PIN_VISIBILITY: UINT = WM_APP + 2;
 pub const HTCAPTION: WPARAM = 2;
 pub const VK_ESCAPE: WPARAM = 0x1B;
 pub const VK_CONTROL: i32 = 0x11;
+
+pub const MF_STRING: UINT = 0x00000000;
+pub const MF_CHECKED: UINT = 0x00000008;
+pub const MF_SEPARATOR: UINT = 0x00000800;
+pub const TPM_RIGHTBUTTON: UINT = 0x0002;
+pub const TPM_NONOTIFY: UINT = 0x0080;
+pub const TPM_RETURNCMD: UINT = 0x0100;
+
+// Win64 HKEY 常量必须由 i32 符号扩展到 isize (0xFFFFFFFF80000001)
+pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001u32 as i32 as isize;
+pub const KEY_QUERY_VALUE: DWORD = 0x0001;
+pub const KEY_SET_VALUE: DWORD = 0x0002;
+pub const REG_SZ: DWORD = 1;
+pub const ERROR_SUCCESS: LONG = 0;
+pub const ERROR_FILE_NOT_FOUND: LONG = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -187,6 +206,8 @@ extern "system" {
     pub fn GetDC(hWnd: HWND) -> HDC;
     pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
     pub fn GetCursorInfo(pci: *mut CURSORINFO) -> BOOL;
+    pub fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
+    pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
     pub fn DrawIconEx(
         hdc: HDC,
         xLeft: i32,
@@ -211,8 +232,28 @@ extern "system" {
     pub fn OpenClipboard(hWndNewOwner: HWND) -> BOOL;
     pub fn EmptyClipboard() -> BOOL;
     pub fn SetClipboardData(uFormat: UINT, hMem: HANDLE) -> HANDLE;
+    pub fn GetClipboardData(uFormat: UINT) -> HANDLE;
+    pub fn IsClipboardFormatAvailable(format: UINT) -> BOOL;
     pub fn CloseClipboard() -> BOOL;
     pub fn RegisterClipboardFormatW(lpszFormat: *const u16) -> UINT;
+
+    pub fn CreatePopupMenu() -> HMENU;
+    pub fn AppendMenuW(
+        hMenu: HMENU,
+        uFlags: UINT,
+        uIDNewItem: usize,
+        lpNewItem: *const u16,
+    ) -> BOOL;
+    pub fn TrackPopupMenu(
+        hMenu: HMENU,
+        uFlags: UINT,
+        x: i32,
+        y: i32,
+        nReserved: i32,
+        hWnd: HWND,
+        prcRect: *const RECT,
+    ) -> BOOL;
+    pub fn DestroyMenu(hMenu: HMENU) -> BOOL;
 
     pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
     pub fn RegisterClassExW(Arg1: *const WNDCLASSEXW) -> ATOM;
@@ -267,6 +308,7 @@ extern "system" {
 
 #[link(name = "gdi32")]
 extern "system" {
+    pub fn GetDeviceCaps(hdc: HDC, index: i32) -> i32;
     pub fn CreateCompatibleDC(hdc: HDC) -> HDC;
     pub fn DeleteDC(hdc: HDC) -> BOOL;
     pub fn CreateDIBSection(
@@ -310,6 +352,47 @@ extern "system" {
     pub fn GlobalLock(hMem: HGLOBAL) -> *mut c_void;
     pub fn GlobalUnlock(hMem: HGLOBAL) -> BOOL;
     pub fn GlobalFree(hMem: HGLOBAL) -> HGLOBAL;
+    pub fn GlobalSize(hMem: HGLOBAL) -> usize;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    pub fn RegOpenKeyExW(
+        hKey: HKEY,
+        lpSubKey: *const u16,
+        ulOptions: DWORD,
+        samDesired: DWORD,
+        phkResult: *mut HKEY,
+    ) -> LONG;
+    pub fn RegCreateKeyExW(
+        hKey: HKEY,
+        lpSubKey: *const u16,
+        Reserved: DWORD,
+        lpClass: *const u16,
+        dwOptions: DWORD,
+        samDesired: DWORD,
+        lpSecurityAttributes: *const c_void,
+        phkResult: *mut HKEY,
+        lpdwDisposition: *mut DWORD,
+    ) -> LONG;
+    pub fn RegQueryValueExW(
+        hKey: HKEY,
+        lpValueName: *const u16,
+        lpReserved: *const DWORD,
+        lpType: *mut DWORD,
+        lpData: *mut BYTE,
+        lpcbData: *mut DWORD,
+    ) -> LONG;
+    pub fn RegSetValueExW(
+        hKey: HKEY,
+        lpValueName: *const u16,
+        Reserved: DWORD,
+        dwType: DWORD,
+        lpData: *const BYTE,
+        cbData: DWORD,
+    ) -> LONG;
+    pub fn RegDeleteValueW(hKey: HKEY, lpValueName: *const u16) -> LONG;
+    pub fn RegCloseKey(hKey: HKEY) -> LONG;
 }
 
 #[inline]

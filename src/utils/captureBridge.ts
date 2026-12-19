@@ -6,6 +6,7 @@ import type {
   PermissionStatusValue,
   RecordingFormat,
   ShortcutConfig,
+  ShortcutRegistrationStatus,
   StartRecordingOptions,
   WindowRectInfo,
 } from '../types/snaplite';
@@ -27,9 +28,26 @@ declare global {
       event?: {
         listen?: TauriListenFn;
       };
+      window?: {
+        getCurrentWindow?: () => {
+          label?: string;
+          hide?: () => Promise<void>;
+        };
+      };
+      webviewWindow?: {
+        getCurrentWebviewWindow?: () => {
+          label?: string;
+          hide?: () => Promise<void>;
+        };
+      };
     };
     __TAURI_INTERNALS__?: {
       invoke?: TauriInvokeFn;
+      metadata?: {
+        currentWindow?: {
+          label?: string;
+        };
+      };
     };
     showSaveFilePicker?: (options?: {
       suggestedName?: string;
@@ -63,6 +81,13 @@ export function isTauriDesktopRuntime(): boolean {
 
 export function isTauriOverlayWindow(): boolean {
   if (typeof window === 'undefined') return false;
+  const label =
+    window.__TAURI__?.window?.getCurrentWindow?.()?.label ??
+    window.__TAURI__?.webviewWindow?.getCurrentWebviewWindow?.()?.label ??
+    window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label;
+  if (label === 'capture-overlay') {
+    return true;
+  }
   return new URLSearchParams(window.location.search).get('overlay') === '1';
 }
 
@@ -110,6 +135,7 @@ const webMockPins = new Map<
   string,
   { rect: CaptureRect; opacity: number; scale: number; clickThrough: boolean }
 >();
+let webMockLaunchAtLogin = false;
 
 const MIME_MAP: Record<MediaExt, string> = {
   png: 'image/png',
@@ -651,10 +677,53 @@ export const captureBridge = {
     return { saved: false };
   },
 
-  async registerGlobalShortcuts(map: ShortcutConfig): Promise<void> {
+  async registerGlobalShortcuts(map: ShortcutConfig): Promise<ShortcutRegistrationStatus> {
     const invoke = getTauriInvoke();
     if (invoke) {
-      await invoke<void>('register_global_shortcuts', { map });
+      return invoke<ShortcutRegistrationStatus>('register_global_shortcuts', { map });
+    }
+    return { ok: true, errors: {} };
+  },
+
+  async getShortcutRegistrationStatus(): Promise<ShortcutRegistrationStatus> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<ShortcutRegistrationStatus>('get_shortcut_registration_status');
+    }
+    return { ok: true, errors: {} };
+  },
+
+  async getLaunchAtLogin(): Promise<boolean> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<boolean>('get_launch_at_login');
+    }
+    return webMockLaunchAtLogin;
+  },
+
+  async setLaunchAtLogin(enabled: boolean): Promise<boolean> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<boolean>('set_launch_at_login', { enabled });
+    }
+    webMockLaunchAtLogin = enabled;
+    return enabled;
+  },
+
+  async notifyHistoryUpdated(): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('notify_history_updated');
+    }
+  },
+
+  async hideCurrentWindow(): Promise<void> {
+    if (typeof window === 'undefined') return;
+    const win =
+      window.__TAURI__?.window?.getCurrentWindow?.() ??
+      window.__TAURI__?.webviewWindow?.getCurrentWebviewWindow?.();
+    if (win?.hide) {
+      await win.hide();
     }
   },
 

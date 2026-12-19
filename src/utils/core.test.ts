@@ -3,14 +3,24 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import {
+  clearPersistedHistory,
+  loadPersistedHistory,
+  mergeHistoryEntries,
+  removePersistedHistoryEntry,
+  upsertPersistedHistoryEntry,
+} from '../constants/defaults';
 import { APP_VERSION, bumpBase10Version, compareVersions } from '../constants/version';
 import { formatColorValue, hexToRgb, isLightColor, rgbToHex } from './color';
 import {
   clampRectToViewport,
   computeFloatingToolbarPosition,
   findTopmostWindowAtPoint,
+  logicalToPhysicalRect,
   normalizeRect,
+  normalizeWindowsToLogical,
   nudgeRect,
+  physicalToLogicalRect,
   resizeRectByHandle,
 } from './geometry';
 import { StreamingGifEncoder } from './gifEncoder';
@@ -84,6 +94,97 @@ test('selection geometry normalizes, clamps, resizes 8 handles, nudges 1px, and 
     },
   ]);
   assert.equal(hit?.id, 'front');
+});
+
+test('high-DPI physical <-> logical window coordinate conversion aligns cursor hit-testing at 125%/150%/200% and multi-monitor negative origins', () => {
+  // 150% Windows 缩放 (2560x1440 物理像素 -> 1707x960 CSS 逻辑视口)
+  const physWin150 = { x: 300, y: 150, width: 1200, height: 900 };
+  const logical150 = physicalToLogicalRect(physWin150, 0, 0, 1.5);
+  assert.deepEqual(logical150, { x: 200, y: 100, width: 800, height: 600 });
+  assert.deepEqual(logicalToPhysicalRect(logical150, 0, 0, 1.5), physWin150);
+
+  // 多显示器副屏负坐标原点 (originX = -1920, scale = 1.25)
+  const physSecondary = { x: -1670, y: 125, width: 1000, height: 500 };
+  const logicalSecondary = physicalToLogicalRect(physSecondary, -1920, 0, 1.25);
+  assert.deepEqual(logicalSecondary, { x: 200, y: 100, width: 800, height: 400 });
+  assert.deepEqual(
+    logicalToPhysicalRect(logicalSecondary, -1920, 0, 1.25),
+    physSecondary
+  );
+
+  // 200% 缩放下窗口列表归一化后与 CSS 鼠标坐标 (clientX, clientY) 精确命中
+  const normalizedWins = normalizeWindowsToLogical(
+    [
+      {
+        id: 'hwnd_editor',
+        title: 'VS Code',
+        appName: 'Chrome_WidgetWin_1',
+        zOrder: 1,
+        rect: { x: 400, y: 200, width: 1600, height: 1000 },
+      },
+    ],
+    0,
+    0,
+    2.0
+  );
+  assert.deepEqual(normalizedWins[0]?.rect, { x: 200, y: 100, width: 800, height: 500 });
+  assert.equal(findTopmostWindowAtPoint(250, 150, normalizedWins)?.id, 'hwnd_editor');
+  assert.equal(findTopmostWindowAtPoint(195, 150, normalizedWins), null);
+});
+
+test('cross-window atomic history upsert merges overlay and main records without overwriting', () => {
+  const sharedStorage = new SafeStorage(() => null);
+
+  const entry1 = {
+    id: 'hist_1001',
+    kind: 'screenshot' as const,
+    title: 'SnapLite_Capture_1',
+    ext: 'png' as const,
+    width: 800,
+    height: 600,
+    sizeBytes: 2048,
+    createdAt: 1000,
+    thumbnailUrl: 'data:image/png;base64,AAA',
+    previewUrl: 'data:image/png;base64,AAA',
+  };
+
+  const entry2 = {
+    id: 'hist_1002',
+    kind: 'gif' as const,
+    title: 'SnapLite_GIF_2',
+    ext: 'gif' as const,
+    width: 640,
+    height: 360,
+    sizeBytes: 8192,
+    durationMs: 2400,
+    createdAt: 2000,
+    thumbnailUrl: 'data:image/gif;base64,BBB',
+    previewUrl: 'blob:http://localhost:3000/temp-gif',
+  };
+
+  // 窗口 A (capture-overlay) 写入第一条截图记录
+  const afterFirst = upsertPersistedHistoryEntry(entry1, sharedStorage);
+  assert.equal(afterFirst.length, 1);
+
+  // 窗口 B / 下一轮捕获在未持有旧内存状态时原子追加第二条 GIF 记录，绝不覆盖 entry1
+  const afterSecond = upsertPersistedHistoryEntry(entry2, sharedStorage);
+  assert.equal(afterSecond.length, 2);
+  assert.equal(afterSecond[0]?.id, 'hist_1002');
+  assert.equal(afterSecond[1]?.id, 'hist_1001');
+  // blob: 临时 URL 自动降级为持久化安全的 thumbnailUrl
+  assert.equal(afterSecond[0]?.previewUrl, 'data:image/gif;base64,BBB');
+
+  // 重复写入相同 id 自动去重
+  const deduped = mergeHistoryEntries(afterSecond, entry1, 30);
+  assert.equal(deduped.length, 2);
+
+  // 删除单条与清空验证
+  const afterRemove = removePersistedHistoryEntry('hist_1001', sharedStorage);
+  assert.equal(afterRemove.length, 1);
+  assert.equal(loadPersistedHistory(sharedStorage)[0]?.id, 'hist_1002');
+
+  clearPersistedHistory(sharedStorage);
+  assert.equal(loadPersistedHistory(sharedStorage).length, 0);
 });
 
 test('floating toolbar edge-avoidance flips above or inside selection near screen boundaries', () => {
@@ -308,9 +409,9 @@ test('StreamingGifEncoder generates valid GIF89a animated binary stream', () => 
 
 test('Tauri v2 client resources, binary icons, capabilities, workflow, and version sync are complete', () => {
   const root = process.cwd();
-  assert.equal(APP_VERSION, '0.1.2');
+  assert.match(APP_VERSION, /^\d+\.\d+\.\d+$/);
 
-  // 1. package.json 版本同步且严禁引入重型/违规依赖
+  // 1. package.json 版本同步且严禁引入重型/违规依赖，也严禁残留 package-lock.json
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   assert.equal(pkg.version, APP_VERSION);
   const allDeps = { ...pkg.dependencies, ...pkg.devDependencies };
@@ -325,14 +426,24 @@ test('Tauri v2 client resources, binary icons, capabilities, workflow, and versi
     assert.equal(banned in allDeps, false, `Banned dependency present: ${banned}`);
   }
 
-  // 2. tauri.conf.json 与 Cargo.toml 版本同步 + 双窗配置校验
+  // 2. tauri.conf.json 与 Cargo.toml 版本同步 + 纯托盘后台静默启动配置校验
   const tauriConf = JSON.parse(
     fs.readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8')
   );
   assert.equal(tauriConf.version, APP_VERSION);
   assert.equal(tauriConf.app.withGlobalTauri, true);
-  const windowLabels = (tauriConf.app.windows as Array<{ label: string }>).map((w) => w.label);
-  assert.deepEqual(windowLabels, ['main', 'capture-overlay']);
+  const windowsCfg = tauriConf.app.windows as Array<{
+    label: string;
+    visible: boolean;
+    title: string;
+  }>;
+  assert.deepEqual(
+    windowsCfg.map((w) => w.label),
+    ['main', 'capture-overlay']
+  );
+  assert.equal(windowsCfg[0]?.visible, false, 'main window must start hidden in system tray');
+  assert.equal(windowsCfg[0]?.title, 'SnapLite 偏好设置');
+  assert.equal(windowsCfg[1]?.visible, false, 'capture-overlay must start hidden and warm');
 
   const cargoToml = fs.readFileSync(path.join(root, 'src-tauri/Cargo.toml'), 'utf8');
   assert.ok(cargoToml.includes(`version = "${APP_VERSION}"`));

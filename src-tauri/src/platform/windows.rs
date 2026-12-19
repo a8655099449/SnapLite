@@ -387,6 +387,7 @@ struct PinSharedState {
     orig_width: u32,
     orig_height: u32,
     orig_pbgra: Vec<u8>,
+    png_bytes: Vec<u8>,
     pos_x: i32,
     pos_y: i32,
     scale: f32,
@@ -497,6 +498,349 @@ unsafe fn sync_pin_click_through_style(hwnd: HWND, click_through: bool) {
     }
 }
 
+const PIN_CMD_COPY: i32 = 1001;
+const PIN_CMD_RESET_SCALE: i32 = 1002;
+const PIN_CMD_ZOOM_IN: i32 = 1003;
+const PIN_CMD_ZOOM_OUT: i32 = 1004;
+const PIN_CMD_OPACITY_100: i32 = 1010;
+const PIN_CMD_OPACITY_70: i32 = 1011;
+const PIN_CMD_OPACITY_40: i32 = 1012;
+const PIN_CMD_CLICK_THROUGH: i32 = 1020;
+const PIN_CMD_CLOSE_THIS: i32 = 1030;
+const PIN_CMD_CLOSE_ALL: i32 = 1031;
+
+unsafe fn append_menu_text(hmenu: HMENU, flags: UINT, id: usize, label: &str) {
+    let wide = to_wide_null(label);
+    let _ = AppendMenuW(hmenu, flags, id, wide.as_ptr());
+}
+
+fn copy_png_bytes_to_win32_clipboard(png_bytes: &[u8]) -> PlatformResult<bool> {
+    if png_bytes.is_empty() {
+        return Ok(false);
+    }
+    let (width, height, rgba) = decode_png_to_rgba(png_bytes)?;
+
+    // 构建标准 Bottom-Up 32-bit BGRA CF_DIB 数据块，兼容所有传统与现代 Windows 应用
+    let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+    let pixel_bytes = (width * height * 4) as usize;
+    let mut dib_buf = vec![0u8; header_size + pixel_bytes];
+
+    let bih = BITMAPINFOHEADER {
+        biSize: header_size as DWORD,
+        biWidth: width as LONG,
+        biHeight: height as LONG, // 正数 = 标准 Bottom-Up DIB
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: pixel_bytes as DWORD,
+        ..Default::default()
+    };
+
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&bih as *const BITMAPINFOHEADER) as *const u8,
+            dib_buf.as_mut_ptr(),
+            header_size,
+        );
+
+        let stride = (width * 4) as usize;
+        for y in 0..(height as usize) {
+            let src_row = &rgba[y * stride..(y + 1) * stride];
+            let dst_offset = header_size + (height as usize - 1 - y) * stride;
+            let dst_row = &mut dib_buf[dst_offset..dst_offset + stride];
+            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                d[0] = s[2]; // B
+                d[1] = s[1]; // G
+                d[2] = s[0]; // R
+                d[3] = s[3]; // A
+            }
+        }
+
+        if OpenClipboard(0) == 0 {
+            return Err(PlatformError::InternalError(
+                "OpenClipboard failed".into(),
+            ));
+        }
+        EmptyClipboard();
+
+        // 1. 写入 CF_DIB
+        let h_dib = GlobalAlloc(GMEM_MOVEABLE, dib_buf.len());
+        if h_dib != 0 {
+            let ptr = GlobalLock(h_dib);
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(dib_buf.as_ptr(), ptr as *mut u8, dib_buf.len());
+                GlobalUnlock(h_dib);
+                if SetClipboardData(CF_DIB, h_dib) == 0 {
+                    GlobalFree(h_dib);
+                }
+            } else {
+                GlobalFree(h_dib);
+            }
+        }
+
+        // 2. 同时写入注册的 "PNG" 透明通道剪贴板格式
+        let png_fmt_name = to_wide_null("PNG");
+        let cf_png = RegisterClipboardFormatW(png_fmt_name.as_ptr());
+        if cf_png != 0 {
+            let h_png = GlobalAlloc(GMEM_MOVEABLE, png_bytes.len());
+            if h_png != 0 {
+                let ptr = GlobalLock(h_png);
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(
+                        png_bytes.as_ptr(),
+                        ptr as *mut u8,
+                        png_bytes.len(),
+                    );
+                    GlobalUnlock(h_png);
+                    if SetClipboardData(cf_png, h_png) == 0 {
+                        GlobalFree(h_png);
+                    }
+                } else {
+                    GlobalFree(h_png);
+                }
+            }
+        }
+
+        CloseClipboard();
+    }
+    Ok(true)
+}
+
+fn read_png_bytes_from_win32_clipboard() -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return None;
+        }
+
+        let mut result: Option<(u32, u32, Vec<u8>)> = None;
+
+        // 1. 优先读取原生 "PNG" 剪贴板格式
+        let png_fmt_name = to_wide_null("PNG");
+        let cf_png = RegisterClipboardFormatW(png_fmt_name.as_ptr());
+        if cf_png != 0 && IsClipboardFormatAvailable(cf_png) != 0 {
+            let h_mem = GetClipboardData(cf_png);
+            if h_mem != 0 {
+                let size = GlobalSize(h_mem);
+                let ptr = GlobalLock(h_mem);
+                if !ptr.is_null() && size > 8 {
+                    let slice = std::slice::from_raw_parts(ptr as *const u8, size);
+                    if let Ok((w, h, _)) = decode_png_to_rgba(slice) {
+                        result = Some((w, h, slice.to_vec()));
+                    }
+                    GlobalUnlock(h_mem);
+                }
+            }
+        }
+
+        // 2. 回退读取标准 CF_DIB 位图（支持外部截图工具或浏览器复制图片）
+        if result.is_none() && IsClipboardFormatAvailable(CF_DIB) != 0 {
+            let h_dib = GetClipboardData(CF_DIB);
+            if h_dib != 0 {
+                let size = GlobalSize(h_dib);
+                let ptr = GlobalLock(h_dib);
+                let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
+                if !ptr.is_null() && size > hdr_size {
+                    let slice = std::slice::from_raw_parts(ptr as *const u8, size);
+                    let mut bih = BITMAPINFOHEADER::default();
+                    std::ptr::copy_nonoverlapping(
+                        slice.as_ptr(),
+                        (&mut bih as *mut BITMAPINFOHEADER) as *mut u8,
+                        hdr_size,
+                    );
+                    let w = bih.biWidth;
+                    let top_down = bih.biHeight < 0;
+                    let h = bih.biHeight.unsigned_abs();
+                    let bpp = bih.biBitCount;
+                    let offset = (bih.biSize as usize).max(hdr_size);
+
+                    if w > 0
+                        && h > 0
+                        && w <= 8192
+                        && h <= 8192
+                        && (bpp == 32 || bpp == 24)
+                        && (bih.biCompression == BI_RGB || bih.biCompression == 3)
+                    {
+                        let extra_masks = if bih.biCompression == 3 && bih.biSize == 40 {
+                            12usize
+                        } else {
+                            0usize
+                        };
+                        let pixel_start = offset + extra_masks;
+                        let row_stride = (((w as usize * bpp as usize) + 31) / 32) * 4;
+                        let needed = pixel_start + row_stride * (h as usize);
+                        if size >= needed {
+                            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+                            for y in 0..(h as usize) {
+                                let src_y = if top_down { y } else { (h as usize) - 1 - y };
+                                let src_row = &slice[pixel_start + src_y * row_stride..];
+                                let dst_row =
+                                    &mut rgba[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
+                                if bpp == 32 {
+                                    // 判断 Alpha 通道是否全为 0（部分 Win32 GDI 剪贴板 32位 DIB Alpha 置 0）
+                                    for x in 0..(w as usize) {
+                                        dst_row[x * 4] = src_row[x * 4 + 2];
+                                        dst_row[x * 4 + 1] = src_row[x * 4 + 1];
+                                        dst_row[x * 4 + 2] = src_row[x * 4];
+                                        dst_row[x * 4 + 3] = src_row[x * 4 + 3];
+                                    }
+                                } else {
+                                    for x in 0..(w as usize) {
+                                        dst_row[x * 4] = src_row[x * 3 + 2];
+                                        dst_row[x * 4 + 1] = src_row[x * 3 + 1];
+                                        dst_row[x * 4 + 2] = src_row[x * 3];
+                                        dst_row[x * 4 + 3] = 255;
+                                    }
+                                }
+                            }
+                            if bpp == 32 && rgba.chunks_exact(4).all(|px| px[3] == 0) {
+                                for px in rgba.chunks_exact_mut(4) {
+                                    px[3] = 255;
+                                }
+                            }
+                            if let Ok(png_bytes) = encode_rgba_to_png_bytes(w as u32, h, &rgba) {
+                                result = Some((w as u32, h, png_bytes));
+                            }
+                        }
+                    }
+                }
+                if !ptr.is_null() {
+                    GlobalUnlock(h_dib);
+                }
+            }
+        }
+
+        CloseClipboard();
+        result
+    }
+}
+
+unsafe fn show_pin_context_menu(hwnd: HWND) {
+    let state_arc = match pin_registry().lock().ok().and_then(|m| m.get(&hwnd).cloned()) {
+        Some(arc) => arc,
+        None => return,
+    };
+
+    let (cur_opacity, cur_click_through) = match state_arc.lock() {
+        Ok(st) => (st.opacity, st.click_through),
+        Err(_) => return,
+    };
+
+    let hmenu = CreatePopupMenu();
+    if hmenu == 0 {
+        return;
+    }
+
+    append_menu_text(hmenu, MF_STRING, PIN_CMD_COPY as usize, "复制图片到剪贴板");
+    append_menu_text(hmenu, MF_STRING, PIN_CMD_RESET_SCALE as usize, "重置缩放 (100%)");
+    append_menu_text(hmenu, MF_STRING, PIN_CMD_ZOOM_IN as usize, "放大 (+25%)");
+    append_menu_text(hmenu, MF_STRING, PIN_CMD_ZOOM_OUT as usize, "缩小 (-25%)");
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+
+    let flag_100 = if (cur_opacity - 1.0).abs() < 0.08 {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    let flag_70 = if (cur_opacity - 0.7).abs() < 0.08 {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    let flag_40 = if (cur_opacity - 0.4).abs() < 0.08 {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    append_menu_text(hmenu, flag_100, PIN_CMD_OPACITY_100 as usize, "透明度 100%");
+    append_menu_text(hmenu, flag_70, PIN_CMD_OPACITY_70 as usize, "透明度 70%");
+    append_menu_text(hmenu, flag_40, PIN_CMD_OPACITY_40 as usize, "透明度 40%");
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+
+    let flag_ct = if cur_click_through {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    append_menu_text(hmenu, flag_ct, PIN_CMD_CLICK_THROUGH as usize, "鼠标穿透");
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+
+    append_menu_text(hmenu, MF_STRING, PIN_CMD_CLOSE_THIS as usize, "关闭此贴图");
+    append_menu_text(hmenu, MF_STRING, PIN_CMD_CLOSE_ALL as usize, "关闭全部贴图");
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        hmenu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        std::ptr::null(),
+    );
+    let _ = DestroyMenu(hmenu);
+
+    match cmd {
+        PIN_CMD_COPY => {
+            let png_opt = state_arc.lock().ok().map(|st| st.png_bytes.clone());
+            if let Some(png_bytes) = png_opt {
+                let _ = copy_png_bytes_to_win32_clipboard(&png_bytes);
+            }
+        }
+        PIN_CMD_RESET_SCALE => {
+            if let Ok(mut st) = state_arc.lock() {
+                st.scale = 1.0;
+                repaint_layered_pin(hwnd, &st);
+            };
+        }
+        PIN_CMD_ZOOM_IN => {
+            if let Ok(mut st) = state_arc.lock() {
+                st.scale = (st.scale + 0.25).clamp(0.25, 3.5);
+                repaint_layered_pin(hwnd, &st);
+            };
+        }
+        PIN_CMD_ZOOM_OUT => {
+            if let Ok(mut st) = state_arc.lock() {
+                st.scale = (st.scale - 0.25).clamp(0.25, 3.5);
+                repaint_layered_pin(hwnd, &st);
+            };
+        }
+        PIN_CMD_OPACITY_100 | PIN_CMD_OPACITY_70 | PIN_CMD_OPACITY_40 => {
+            let target_op = match cmd {
+                PIN_CMD_OPACITY_70 => 0.7,
+                PIN_CMD_OPACITY_40 => 0.4,
+                _ => 1.0,
+            };
+            if let Ok(mut st) = state_arc.lock() {
+                st.opacity = target_op;
+                repaint_layered_pin(hwnd, &st);
+            };
+        }
+        PIN_CMD_CLICK_THROUGH => {
+            if let Ok(mut st) = state_arc.lock() {
+                st.click_through = !st.click_through;
+                sync_pin_click_through_style(hwnd, st.click_through);
+                repaint_layered_pin(hwnd, &st);
+            };
+        }
+        PIN_CMD_CLOSE_THIS => {
+            DestroyWindow(hwnd);
+        }
+        PIN_CMD_CLOSE_ALL => {
+            let all_hwnds: Vec<HWND> = pin_registry()
+                .lock()
+                .ok()
+                .map(|m| m.keys().copied().collect())
+                .unwrap_or_default();
+            for h in all_hwnds {
+                let _ = PostMessageW(h, WM_CLOSE, 0, 0);
+            }
+        }
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn pin_window_proc(
     hwnd: HWND,
     msg: UINT,
@@ -526,19 +870,8 @@ unsafe extern "system" fn pin_window_proc(
             0
         }
         WM_RBUTTONUP => {
-            // 右键单击重置 100% 缩放，若已为 100% 则直接关闭（极简快捷操作）
-            let state_arc = pin_registry().lock().ok().and_then(|m| m.get(&hwnd).cloned());
-            if let Some(arc) = state_arc {
-                if let Ok(mut st) = arc.lock() {
-                    if (st.scale - 1.0).abs() > 0.04 {
-                        st.scale = 1.0;
-                        repaint_layered_pin(hwnd, &st);
-                    } else {
-                        drop(st);
-                        DestroyWindow(hwnd);
-                    }
-                };
-            }
+            // 弹出原生 Win32 贴图右键菜单（绝不直接销毁贴图）
+            show_pin_context_menu(hwnd);
             0
         }
         WM_KEYDOWN => {
@@ -588,7 +921,7 @@ unsafe extern "system" fn pin_window_proc(
         WM_DESTROY => {
             if let Ok(mut reg) = pin_registry().lock() {
                 reg.remove(&hwnd);
-            }
+            };
             PostQuitMessage(0);
             0
         }
@@ -984,20 +1317,15 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
             BASE64_STANDARD.encode(&png_bytes)
         );
 
-        let scale_factor = unsafe {
-            let dpi = GetDpiForSystem();
-            if dpi > 0 {
-                dpi as f64 / 96.0
-            } else {
-                1.0
-            }
-        };
+        let scale_factor = query_system_scale_factor();
 
         Ok(CaptureFrame {
             data_url,
             width: target.width,
             height: target.height,
             scale_factor,
+            origin_x: target.x,
+            origin_y: target.y,
             captured_at: now_epoch_ms(),
         })
     }
@@ -1026,6 +1354,7 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
             orig_width: orig_w,
             orig_height: orig_h,
             orig_pbgra,
+            png_bytes: raw_bytes,
             pos_x: payload.rect.x,
             pos_y: payload.rect.y,
             scale: payload.scale.unwrap_or(1.0).clamp(0.25, 3.5),
@@ -1291,98 +1620,167 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
     }
 
     fn copy_image_to_clipboard(&self, png_bytes: &[u8]) -> PlatformResult<bool> {
-        if png_bytes.is_empty() {
-            return Ok(false);
-        }
-        let (width, height, rgba) = decode_png_to_rgba(png_bytes)?;
+        copy_png_bytes_to_win32_clipboard(png_bytes)
+    }
 
-        // 构建标准 Bottom-Up 32-bit BGRA CF_DIB 数据块，兼容所有传统与现代 Windows 应用
-        let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
-        let pixel_bytes = (width * height * 4) as usize;
-        let mut dib_buf = vec![0u8; header_size + pixel_bytes];
+    fn pin_clipboard_image(&self) -> PlatformResult<Option<PinCreated>> {
+        let Some((orig_w, orig_h, png_bytes)) = read_png_bytes_from_win32_clipboard() else {
+            return Ok(None);
+        };
+        let (_, _, rgba) = decode_png_to_rgba(&png_bytes)?;
+        let orig_pbgra = rgba_to_premultiplied_bgra(&rgba);
 
-        let bih = BITMAPINFOHEADER {
-            biSize: header_size as DWORD,
-            biWidth: width as LONG,
-            biHeight: height as LONG, // 正数 = 标准 Bottom-Up DIB
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: pixel_bytes as DWORD,
-            ..Default::default()
+        let (pos_x, pos_y) = unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt) != 0 {
+                (
+                    (pt.x - (orig_w as i32 / 2)).max(24),
+                    (pt.y - (orig_h as i32 / 2)).max(24),
+                )
+            } else {
+                (160, 120)
+            }
         };
 
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                (&bih as *const BITMAPINFOHEADER) as *const u8,
-                dib_buf.as_mut_ptr(),
-                header_size,
-            );
+        let shared = Arc::new(Mutex::new(PinSharedState {
+            orig_width: orig_w,
+            orig_height: orig_h,
+            orig_pbgra,
+            png_bytes,
+            pos_x,
+            pos_y,
+            scale: 1.0,
+            opacity: 1.0,
+            click_through: false,
+        }));
 
-            let stride = (width * 4) as usize;
-            for y in 0..(height as usize) {
-                let src_row = &rgba[y * stride..(y + 1) * stride];
-                let dst_offset = header_size + (height as usize - 1 - y) * stride;
-                let dst_row = &mut dib_buf[dst_offset..dst_offset + stride];
-                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                    d[0] = s[2]; // B
-                    d[1] = s[1]; // G
-                    d[2] = s[0]; // R
-                    d[3] = s[3]; // A
-                }
-            }
+        let hwnd = spawn_native_layered_pin_window(Arc::clone(&shared))?;
+        let pin_id = self.next_id("win_pin");
+        let mut map = self
+            .pins
+            .lock()
+            .map_err(|e| PlatformError::InternalError(e.to_string()))?;
+        map.insert(
+            pin_id.clone(),
+            ManagedPinEntry {
+                hwnd,
+                state: shared,
+            },
+        );
+        Ok(Some(PinCreated { pin_id }))
+    }
 
-            if OpenClipboard(0) == 0 {
-                return Err(PlatformError::InternalError(
-                    "OpenClipboard failed".into(),
-                ));
-            }
-            EmptyClipboard();
+    fn get_launch_at_login(&self) -> PlatformResult<bool> {
+        read_win32_launch_at_login()
+    }
 
-            // 1. 写入 CF_DIB
-            let h_dib = GlobalAlloc(GMEM_MOVEABLE, dib_buf.len());
-            if h_dib != 0 {
-                let ptr = GlobalLock(h_dib);
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(
-                        dib_buf.as_ptr(),
-                        ptr as *mut u8,
-                        dib_buf.len(),
-                    );
-                    GlobalUnlock(h_dib);
-                    if SetClipboardData(CF_DIB, h_dib) == 0 {
-                        GlobalFree(h_dib);
-                    }
-                } else {
-                    GlobalFree(h_dib);
-                }
-            }
+    fn set_launch_at_login(&self, enabled: bool) -> PlatformResult<bool> {
+        write_win32_launch_at_login(enabled)
+    }
+}
 
-            // 2. 同时写入注册的 "PNG" 透明通道剪贴板格式
-            let png_fmt_name = to_wide_null("PNG");
-            let cf_png = RegisterClipboardFormatW(png_fmt_name.as_ptr());
-            if cf_png != 0 {
-                let h_png = GlobalAlloc(GMEM_MOVEABLE, png_bytes.len());
-                if h_png != 0 {
-                    let ptr = GlobalLock(h_png);
-                    if !ptr.is_null() {
-                        std::ptr::copy_nonoverlapping(
-                            png_bytes.as_ptr(),
-                            ptr as *mut u8,
-                            png_bytes.len(),
-                        );
-                        GlobalUnlock(h_png);
-                        if SetClipboardData(cf_png, h_png) == 0 {
-                            GlobalFree(h_png);
-                        }
-                    } else {
-                        GlobalFree(h_png);
-                    }
-                }
-            }
-
-            CloseClipboard();
+fn query_system_scale_factor() -> f64 {
+    unsafe {
+        let dpi = GetDpiForSystem();
+        if dpi > 0 {
+            return dpi as f64 / 96.0;
         }
-        Ok(true)
+        let screen_dc = GetDC(0);
+        if screen_dc != 0 {
+            let log_px = GetDeviceCaps(screen_dc, LOGPIXELSX);
+            ReleaseDC(0, screen_dc);
+            if log_px > 0 {
+                return log_px as f64 / 96.0;
+            }
+        }
+        1.0
+    }
+}
+
+fn read_win32_launch_at_login() -> PlatformResult<bool> {
+    unsafe {
+        let subkey = to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let val_name = to_wide_null("SnapLite");
+        let mut hkey: HKEY = 0;
+        let open_status = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        );
+        if open_status != ERROR_SUCCESS {
+            return Ok(false);
+        }
+        let mut val_type: DWORD = 0;
+        let mut cb_data: DWORD = 0;
+        let query_status = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null(),
+            &mut val_type,
+            std::ptr::null_mut(),
+            &mut cb_data,
+        );
+        let _ = RegCloseKey(hkey);
+        Ok(query_status == ERROR_SUCCESS && val_type == REG_SZ && cb_data > 2)
+    }
+}
+
+fn write_win32_launch_at_login(enabled: bool) -> PlatformResult<bool> {
+    unsafe {
+        let subkey = to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let val_name = to_wide_null("SnapLite");
+        let mut hkey: HKEY = 0;
+        let open_status = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_SET_VALUE | KEY_QUERY_VALUE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        );
+        if open_status != ERROR_SUCCESS {
+            return Err(PlatformError::InternalError(format!(
+                "RegCreateKeyExW failed with code {open_status}"
+            )));
+        }
+
+        if enabled {
+            let exe_path = std::env::current_exe().map_err(|e| {
+                let _ = RegCloseKey(hkey);
+                PlatformError::InternalError(format!("current_exe failed: {e}"))
+            })?;
+            let quoted_cmd = format!("\"{}\"", exe_path.to_string_lossy());
+            let wide_cmd = to_wide_null(&quoted_cmd);
+            let byte_len = (wide_cmd.len() * std::mem::size_of::<u16>()) as DWORD;
+            let set_status = RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ,
+                wide_cmd.as_ptr() as *const BYTE,
+                byte_len,
+            );
+            let _ = RegCloseKey(hkey);
+            if set_status != ERROR_SUCCESS {
+                return Err(PlatformError::InternalError(format!(
+                    "RegSetValueExW failed with code {set_status}"
+                )));
+            }
+            Ok(true)
+        } else {
+            let del_status = RegDeleteValueW(hkey, val_name.as_ptr());
+            let _ = RegCloseKey(hkey);
+            if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
+                return Err(PlatformError::InternalError(format!(
+                    "RegDeleteValueW failed with code {del_status}"
+                )));
+            }
+            Ok(false)
+        }
     }
 }

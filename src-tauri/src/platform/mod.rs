@@ -22,6 +22,10 @@ pub struct CaptureFrame {
     pub width: u32,
     pub height: u32,
     pub scale_factor: f64,
+    #[serde(default)]
+    pub origin_x: i32,
+    #[serde(default)]
+    pub origin_y: i32,
     pub captured_at: u64,
 }
 
@@ -165,6 +169,12 @@ pub trait PlatformCaptureBackend: Send + Sync {
     fn stop_recording(&self, session_id: &str) -> PlatformResult<RecordingSummary>;
 
     fn copy_image_to_clipboard(&self, png_bytes: &[u8]) -> PlatformResult<bool>;
+
+    fn pin_clipboard_image(&self) -> PlatformResult<Option<PinCreated>>;
+
+    fn get_launch_at_login(&self) -> PlatformResult<bool>;
+
+    fn set_launch_at_login(&self, enabled: bool) -> PlatformResult<bool>;
 }
 
 pub fn create_platform_backend() -> Box<dyn PlatformCaptureBackend> {

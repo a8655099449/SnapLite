@@ -105,6 +105,56 @@ export function nudgeRect(
   );
 }
 
+/**
+ * 将系统枚举到的物理像素矩形（如 Win32 DWMWA_EXTENDED_FRAME_BOUNDS）
+ * 转换为覆盖层窗口内的 CSS 逻辑坐标（与 MouseEvent clientX / clientY 严格对齐）
+ */
+export function physicalToLogicalRect(
+  physRect: CaptureRect,
+  originX = 0,
+  originY = 0,
+  scaleFactor = 1
+): CaptureRect {
+  const safeScale = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
+  return {
+    x: Math.round((physRect.x - originX) / safeScale),
+    y: Math.round((physRect.y - originY) / safeScale),
+    width: Math.max(1, Math.round(physRect.width / safeScale)),
+    height: Math.max(1, Math.round(physRect.height / safeScale)),
+  };
+}
+
+/**
+ * 将覆盖层窗口内的 CSS 逻辑选区矩形还原为桌面物理像素坐标
+ * （用于高分屏下原生贴图定位与 MediaFoundation / GIF 区域像素录制）
+ */
+export function logicalToPhysicalRect(
+  logicalRect: CaptureRect,
+  originX = 0,
+  originY = 0,
+  scaleFactor = 1
+): CaptureRect {
+  const safeScale = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
+  return {
+    x: Math.round(originX + logicalRect.x * safeScale),
+    y: Math.round(originY + logicalRect.y * safeScale),
+    width: Math.max(1, Math.round(logicalRect.width * safeScale)),
+    height: Math.max(1, Math.round(logicalRect.height * safeScale)),
+  };
+}
+
+export function normalizeWindowsToLogical(
+  windows: WindowRectInfo[],
+  originX = 0,
+  originY = 0,
+  scaleFactor = 1
+): WindowRectInfo[] {
+  return windows.map((win) => ({
+    ...win,
+    rect: physicalToLogicalRect(win.rect, originX, originY, scaleFactor),
+  }));
+}
+
 export function findTopmostWindowAtPoint(
   px: number,
   py: number,

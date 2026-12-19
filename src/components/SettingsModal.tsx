@@ -25,8 +25,13 @@ import type {
   PermissionState,
   SettingsTabId,
   ShortcutConfig,
+  ShortcutRegistrationStatus,
 } from '../types/snaplite';
-import { captureBridge, isTauriDesktopRuntime } from '../utils/captureBridge';
+import {
+  captureBridge,
+  isTauriDesktopRuntime,
+  listenTauriEvent,
+} from '../utils/captureBridge';
 import {
   formatBytes,
   formatDurationMs,
@@ -44,6 +49,7 @@ import {
 } from '../utils/updater';
 
 interface SettingsModalProps {
+  standalone?: boolean;
   activeTab: SettingsTabId;
   onSelectTab: (tab: SettingsTabId) => void;
   settings: AppSettings;
@@ -58,6 +64,13 @@ interface SettingsModalProps {
   onHideToTray: () => void;
   onNotify: (msg: string) => void;
 }
+
+const FALLBACK_SHORTCUT_PRESETS: Record<keyof ShortcutConfig, string> = {
+  startCapture: 'Alt+A',
+  startRegionRecord: 'Alt+R',
+  quickPinClipboard: 'Alt+Q',
+  togglePinsVisibility: 'Alt+Shift+Q',
+};
 
 const SHORTCUT_LABELS: Record<keyof ShortcutConfig, { title: string; desc: string }> = {
   startCapture: {
@@ -79,6 +92,7 @@ const SHORTCUT_LABELS: Record<keyof ShortcutConfig, { title: string; desc: strin
 };
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
+  standalone = false,
   activeTab,
   onSelectTab,
   settings,
@@ -101,13 +115,54 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     screenRecording: 'granted',
     accessibility: 'granted',
   });
+  const [shortcutStatus, setShortcutStatus] = useState<ShortcutRegistrationStatus>({
+    ok: true,
+    errors: {},
+  });
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [skippedVer, setSkippedVer] = useState<string | null>(() => getSkippedVersion());
 
   useEffect(() => {
     void captureBridge.checkPermissions().then(setPermissions);
+    void captureBridge.getShortcutRegistrationStatus().then(setShortcutStatus);
+
+    // 桌面端真实同步系统注册表中的开机自启动勾选态，并监听托盘菜单切换事件
+    if (isTauriDesktopRuntime()) {
+      void captureBridge
+        .getLaunchAtLogin()
+        .then((enabled) => {
+          if (enabled !== settings.launchAtLogin) {
+            onUpdateSettings({ launchAtLogin: enabled });
+          }
+        })
+        .catch(() => {});
+    }
+
+    let unlistenAutostart: (() => void) | null = null;
+    void listenTauriEvent<boolean>('snaplite://autostart-changed', (enabled) => {
+      onUpdateSettings({ launchAtLogin: enabled });
+    }).then((fn) => {
+      unlistenAutostart = fn;
+    });
+
+    return () => {
+      unlistenAutostart?.();
+    };
   }, []);
+
+  const applyAndRegisterShortcuts = async (nextShortcuts: ShortcutConfig) => {
+    onUpdateSettings({ shortcuts: nextShortcuts });
+    try {
+      const status = await captureBridge.registerGlobalShortcuts(nextShortcuts);
+      setShortcutStatus(status);
+      if (!status.ok) {
+        onNotify('部分快捷键被系统或其他软件占用，请参考黄字提示更换组合键');
+      }
+    } catch {
+      // 忽略沙箱降级异常
+    }
+  };
 
   // 录制自定义全局快捷键输入
   useEffect(() => {
@@ -125,9 +180,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ...settings.shortcuts,
           [recordingShortcutKey]: formatted,
         };
-        onUpdateSettings({ shortcuts: nextShortcuts });
-        void captureBridge.registerGlobalShortcuts(nextShortcuts);
         setRecordingShortcutKey(null);
+        void applyAndRegisterShortcuts(nextShortcuts);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
@@ -183,17 +237,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   return (
     <div
-      role="dialog"
+      role={standalone ? 'main' : 'dialog'}
       aria-label="SnapLite 设置与历史中心"
       data-testid="settings-center-modal"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) {
+        if (!standalone && e.target === e.currentTarget) {
           onHideToTray();
         }
       }}
-      className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-xs"
+      className={
+        standalone
+          ? 'h-screen w-screen overflow-hidden bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100'
+          : 'fixed inset-0 z-40 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-xs'
+      }
     >
-      <div className="flex h-[600px] max-h-[88vh] w-full max-w-4xl overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-2xl dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100">
+      <div
+        className={
+          standalone
+            ? 'flex h-full w-full overflow-hidden bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100'
+            : 'flex h-[600px] max-h-[88vh] w-full max-w-4xl overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-2xl dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100'
+        }
+      >
         {/* 左侧分栏导航 */}
         <aside className="flex w-56 shrink-0 flex-col justify-between border-r border-slate-200 bg-slate-50/80 p-4 dark:border-slate-800 dark:bg-slate-950/50">
           <div>
@@ -235,11 +299,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </nav>
           </div>
 
-          <div className="border-t border-slate-200 pt-3 dark:border-slate-800">
+          <div className="space-y-1.5 border-t border-slate-200 pt-3 dark:border-slate-800">
+            {standalone && (
+              <button
+                type="button"
+                onClick={onTriggerCaptureFromEmpty}
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-sky-600 px-3 py-2 text-xs font-medium text-white hover:bg-sky-500"
+              >
+                <Camera className="h-3.5 w-3.5" />
+                <span>立即截图 ({settings.shortcuts.startCapture})</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
                 onUpdateSettings(DEFAULT_SETTINGS);
+                void applyAndRegisterShortcuts(DEFAULT_SETTINGS.shortcuts);
                 onNotify('已恢复全部默认设置');
               }}
               className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs text-slate-500 hover:bg-slate-200/60 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
@@ -330,15 +405,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                   <label className="flex items-center justify-between py-1 cursor-pointer">
                     <div>
-                      <div className="text-sm font-medium">开机自动静默启动（桌面端预留）</div>
+                      <div className="text-sm font-medium">开机自动静默启动</div>
                       <div className="text-xs text-slate-500 dark:text-slate-400">
-                        登录系统后直接驻留托盘，不自动弹出主设置界面
+                        登录 Windows 后直接静默驻留系统托盘，不自动弹出主设置界面
                       </div>
                     </div>
                     <input
                       type="checkbox"
                       checked={settings.launchAtLogin}
-                      onChange={(e) => onUpdateSettings({ launchAtLogin: e.target.checked })}
+                      onChange={async (e) => {
+                        const desired = e.target.checked;
+                        try {
+                          const actual = await captureBridge.setLaunchAtLogin(desired);
+                          onUpdateSettings({ launchAtLogin: actual });
+                          onNotify(actual ? '已开启开机静默自启动' : '已关闭开机自启动');
+                        } catch {
+                          onUpdateSettings({ launchAtLogin: desired });
+                        }
+                      }}
                       className="h-4 w-4 rounded accent-sky-600"
                     />
                   </label>
@@ -347,7 +431,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="h-px bg-slate-200 dark:bg-slate-800" />
 
                 <section className="space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
                       全局快捷键（点击按键即可录入新组合键）
                     </h3>
@@ -362,18 +446,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     )}
                   </div>
 
+                  {!shortcutStatus.ok && Object.keys(shortcutStatus.errors).length > 0 && (
+                    <div
+                      data-testid="shortcut-os-error-banner"
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+                    >
+                      <div className="flex items-center gap-2">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+                        <span>
+                          检测到部分热键被 Windows 系统或其他软件占用，点击下方对应键位或一键切换无冲突组合键即可立即生效。
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void applyAndRegisterShortcuts(FALLBACK_SHORTCUT_PRESETS)}
+                        className="shrink-0 rounded-md bg-amber-600 px-2.5 py-1 font-medium text-white hover:bg-amber-500"
+                      >
+                        一键切换为 Alt+A / Alt+R 组合
+                      </button>
+                    </div>
+                  )}
+
                   <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
                     {(Object.keys(SHORTCUT_LABELS) as Array<keyof ShortcutConfig>).map((key) => {
                       const info = SHORTCUT_LABELS[key];
                       const isRecording = recordingShortcutKey === key;
                       const conflictKeys = conflicts[key];
+                      const osError = shortcutStatus.errors[key];
 
                       return (
                         <div
                           key={key}
                           className="flex items-center justify-between gap-4 px-4 py-3"
                         >
-                          <div>
+                          <div className="min-w-0">
                             <div className="text-sm font-medium">{info.title}</div>
                             <div className="text-xs text-slate-500 dark:text-slate-400">
                               {info.desc}
@@ -381,6 +487,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             {conflictKeys && conflictKeys.length > 0 && (
                               <div className="mt-1 text-xs text-amber-600 dark:text-amber-400">
                                 与「{SHORTCUT_LABELS[conflictKeys[0]].title}」快捷键冲突
+                              </div>
+                            )}
+                            {osError && (
+                              <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-amber-600 dark:text-amber-400">
+                                <span>{osError}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void applyAndRegisterShortcuts({
+                                      ...settings.shortcuts,
+                                      [key]: FALLBACK_SHORTCUT_PRESETS[key],
+                                    })
+                                  }
+                                  className="font-medium text-sky-600 underline underline-offset-2 hover:text-sky-500 dark:text-sky-400"
+                                >
+                                  改为 {FALLBACK_SHORTCUT_PRESETS[key]}
+                                </button>
                               </div>
                             )}
                           </div>
@@ -391,10 +514,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             onClick={() =>
                               setRecordingShortcutKey((prev) => (prev === key ? null : key))
                             }
-                            className={`flex min-w-[116px] items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold whitespace-nowrap transition-colors ${
+                            className={`flex min-w-[116px] shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold whitespace-nowrap transition-colors ${
                               isRecording
                                 ? 'border-sky-500 bg-sky-500/10 text-sky-600 dark:text-sky-300'
-                                : conflictKeys
+                                : conflictKeys || osError
                                   ? 'border-amber-500 bg-amber-500/10 text-amber-700 dark:text-amber-300'
                                   : 'border-slate-300 bg-slate-50 text-slate-800 hover:border-slate-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
                             }`}

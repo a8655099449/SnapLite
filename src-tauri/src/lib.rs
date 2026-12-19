@@ -1,12 +1,15 @@
 pub mod platform;
 
+use std::collections::HashMap;
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex,
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use platform::{
     create_platform_backend, CaptureFrame, CaptureRect, PermissionState, PinCreated,
@@ -16,12 +19,15 @@ use platform::{
 use serde::{Deserialize, Serialize};
 use tauri::{
     image::Image,
-    menu::{Menu, MenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, State,
+    WindowEvent, Wry,
 };
 use tauri_plugin_dialog::DialogExt;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{
+    Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct RegisteredShortcuts {
@@ -29,6 +35,13 @@ pub struct RegisteredShortcuts {
     pub start_region_record: Option<Shortcut>,
     pub quick_pin_clipboard: Option<Shortcut>,
     pub toggle_pins_visibility: Option<Shortcut>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutRegistrationStatus {
+    pub ok: bool,
+    pub errors: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,8 +56,11 @@ pub struct AppNativeState {
     pub backend: Box<dyn PlatformCaptureBackend>,
     pub close_to_tray: AtomicBool,
     pub pins_visible: AtomicBool,
+    pub last_tray_capture_ms: AtomicU64,
     pub active_shortcuts: Mutex<RegisteredShortcuts>,
+    pub shortcut_status: Mutex<ShortcutRegistrationStatus>,
     pub prepared_overlay: Mutex<Option<PreparedOverlayPayload>>,
+    pub autostart_menu_item: Mutex<Option<CheckMenuItem<Wry>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +72,17 @@ pub struct ShortcutConfig {
     pub toggle_pins_visibility: String,
 }
 
+impl Default for ShortcutConfig {
+    fn default() -> Self {
+        Self {
+            start_capture: "F1".into(),
+            start_region_record: "F2".into(),
+            quick_pin_clipboard: "F3".into(),
+            toggle_pins_visibility: "Shift+F3".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveMediaResult {
@@ -63,21 +90,188 @@ pub struct SaveMediaResult {
     pub path: Option<String>,
 }
 
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn map_token_to_code(token: &str) -> Option<Code> {
+    let upper = token.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "F1" => Some(Code::F1),
+        "F2" => Some(Code::F2),
+        "F3" => Some(Code::F3),
+        "F4" => Some(Code::F4),
+        "F5" => Some(Code::F5),
+        "F6" => Some(Code::F6),
+        "F7" => Some(Code::F7),
+        "F8" => Some(Code::F8),
+        "F9" => Some(Code::F9),
+        "F10" => Some(Code::F10),
+        "F11" => Some(Code::F11),
+        "F12" => Some(Code::F12),
+        "A" => Some(Code::KeyA),
+        "B" => Some(Code::KeyB),
+        "C" => Some(Code::KeyC),
+        "D" => Some(Code::KeyD),
+        "E" => Some(Code::KeyE),
+        "F" => Some(Code::KeyF),
+        "G" => Some(Code::KeyG),
+        "H" => Some(Code::KeyH),
+        "I" => Some(Code::KeyI),
+        "J" => Some(Code::KeyJ),
+        "K" => Some(Code::KeyK),
+        "L" => Some(Code::KeyL),
+        "M" => Some(Code::KeyM),
+        "N" => Some(Code::KeyN),
+        "O" => Some(Code::KeyO),
+        "P" => Some(Code::KeyP),
+        "Q" => Some(Code::KeyQ),
+        "R" => Some(Code::KeyR),
+        "S" => Some(Code::KeyS),
+        "T" => Some(Code::KeyT),
+        "U" => Some(Code::KeyU),
+        "V" => Some(Code::KeyV),
+        "W" => Some(Code::KeyW),
+        "X" => Some(Code::KeyX),
+        "Y" => Some(Code::KeyY),
+        "Z" => Some(Code::KeyZ),
+        "0" => Some(Code::Digit0),
+        "1" => Some(Code::Digit1),
+        "2" => Some(Code::Digit2),
+        "3" => Some(Code::Digit3),
+        "4" => Some(Code::Digit4),
+        "5" => Some(Code::Digit5),
+        "6" => Some(Code::Digit6),
+        "7" => Some(Code::Digit7),
+        "8" => Some(Code::Digit8),
+        "9" => Some(Code::Digit9),
+        "SPACE" => Some(Code::Space),
+        "ESC" | "ESCAPE" => Some(Code::Escape),
+        "ENTER" | "RETURN" => Some(Code::Enter),
+        "TAB" => Some(Code::Tab),
+        "BACKSPACE" => Some(Code::Backspace),
+        "DELETE" | "DEL" => Some(Code::Delete),
+        "INSERT" | "INS" => Some(Code::Insert),
+        "HOME" => Some(Code::Home),
+        "END" => Some(Code::End),
+        "PAGEUP" | "PGUP" => Some(Code::PageUp),
+        "PAGEDOWN" | "PGDN" => Some(Code::PageDown),
+        "UP" | "ARROWUP" => Some(Code::ArrowUp),
+        "DOWN" | "ARROWDOWN" => Some(Code::ArrowDown),
+        "LEFT" | "ARROWLEFT" => Some(Code::ArrowLeft),
+        "RIGHT" | "ARROWRIGHT" => Some(Code::ArrowRight),
+        "`" | "BACKQUOTE" => Some(Code::Backquote),
+        "-" | "MINUS" => Some(Code::Minus),
+        "=" | "EQUAL" => Some(Code::Equal),
+        "PRINTSCREEN" | "PRTSC" => Some(Code::PrintScreen),
+        _ => None,
+    }
+}
+
 fn parse_tauri_shortcut(raw: &str) -> Option<Shortcut> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
+
+    let mut mods = Modifiers::empty();
+    let mut key_code: Option<Code> = None;
+    let mut unknown_token = false;
+
+    for part in trimmed.split('+').map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        let lower = part.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" => mods |= Modifiers::CONTROL,
+            "alt" | "option" => mods |= Modifiers::ALT,
+            "shift" => mods |= Modifiers::SHIFT,
+            "meta" | "super" | "cmd" | "command" | "win" => mods |= Modifiers::SUPER,
+            _ => {
+                if let Some(c) = map_token_to_code(part) {
+                    key_code = Some(c);
+                } else {
+                    unknown_token = true;
+                }
+            }
+        }
+    }
+
+    if !unknown_token {
+        if let Some(code) = key_code {
+            let mods_opt = if mods.is_empty() { None } else { Some(mods) };
+            return Some(Shortcut::new(mods_opt, code));
+        }
+    }
+
     let normalized = trimmed
         .split('+')
         .map(|part| match part.trim() {
-            "Esc" => "Escape",
-            "Meta" => "Super",
+            "Ctrl" | "ctrl" => "Control",
+            "Esc" | "esc" => "Escape",
+            "Meta" | "meta" | "Win" | "win" => "Super",
             other => other,
         })
         .collect::<Vec<_>>()
         .join("+");
     Shortcut::from_str(&normalized).ok()
+}
+
+fn persisted_shortcuts_file(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|dir| dir.join("shortcuts.json"))
+}
+
+fn load_persisted_native_shortcuts(app: &AppHandle) -> ShortcutConfig {
+    if let Some(path) = persisted_shortcuts_file(app) {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(cfg) = serde_json::from_str::<ShortcutConfig>(&raw) {
+                return cfg;
+            }
+        }
+    }
+    ShortcutConfig::default()
+}
+
+fn save_persisted_native_shortcuts(app: &AppHandle, cfg: &ShortcutConfig) {
+    if let Some(path) = persisted_shortcuts_file(app) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(cfg) {
+            let _ = fs::write(path, json);
+        }
+    }
+}
+
+fn show_and_focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn trigger_quick_pin_action(app: &AppHandle) {
+    let state = app.state::<AppNativeState>();
+    // 优先直接读取系统剪贴板位图并创建原生 Layered 贴图窗（即使主窗从未打开也可零延迟贴图）
+    if let Ok(Some(_created)) = state.backend.pin_clipboard_image() {
+        state.pins_visible.store(true, Ordering::Relaxed);
+        return;
+    }
+    // 剪贴板无图像时回退通知隐藏的 main WebView 从最近历史记录创建贴图
+    let _ = app.emit("snaplite://shortcut-action", "quick-pin");
+}
+
+fn trigger_toggle_pins_action(app: &AppHandle) {
+    let state = app.state::<AppNativeState>();
+    let next = !state.pins_visible.load(Ordering::Relaxed);
+    state.pins_visible.store(next, Ordering::Relaxed);
+    let _ = state.backend.set_all_pins_visible(next);
+    let _ = app.emit("snaplite://shortcut-action", "toggle-pins");
 }
 
 /// 预抓取干净桌面快照与可视窗口列表，随后瞬时 (< 50ms) 唤醒预热的 `capture-overlay` 全屏覆盖层窗口
@@ -90,7 +284,10 @@ pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
     let frame_res = state.backend.capture_screen(None);
     let windows = state.backend.list_capturable_windows().unwrap_or_default();
 
+    let mut target_bounds: Option<(i32, i32, u32, u32)> = None;
+
     if let Ok(frame) = frame_res {
+        target_bounds = Some((frame.origin_x, frame.origin_y, frame.width, frame.height));
         if let Ok(mut guard) = state.prepared_overlay.lock() {
             *guard = Some(PreparedOverlayPayload {
                 frame,
@@ -102,8 +299,15 @@ pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
 
     if let Some(overlay) = app.get_webview_window("capture-overlay") {
         let _ = overlay.set_ignore_cursor_events(false);
+        let _ = overlay.set_always_on_top(true);
+        if let Some((ox, oy, ow, oh)) = target_bounds {
+            let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(ox, oy)));
+            let _ = overlay.set_size(Size::Physical(PhysicalSize::new(ow, oh)));
+        }
+        let _ = overlay.unminimize();
         let _ = overlay.show();
         let _ = overlay.set_focus();
+        let _ = overlay.emit("snaplite://overlay-activate", intent.to_string());
     }
 
     let _ = app.emit("snaplite://overlay-activate", intent.to_string());
@@ -215,6 +419,31 @@ fn copy_image_to_clipboard(
 }
 
 #[tauri::command]
+fn get_launch_at_login(state: State<'_, AppNativeState>) -> Result<bool, String> {
+    state
+        .backend
+        .get_launch_at_login()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_launch_at_login(
+    enabled: bool,
+    state: State<'_, AppNativeState>,
+) -> Result<bool, String> {
+    let actual = state
+        .backend
+        .set_launch_at_login(enabled)
+        .map_err(|e| e.to_string())?;
+    if let Ok(guard) = state.autostart_menu_item.lock() {
+        if let Some(ref item) = *guard {
+            let _ = item.set_checked(actual);
+        }
+    };
+    Ok(actual)
+}
+
+#[tauri::command]
 async fn save_media_file(
     app: AppHandle,
     bytes: Vec<u8>,
@@ -262,33 +491,55 @@ fn apply_global_shortcuts(
     app: &AppHandle,
     map: &ShortcutConfig,
     state: &AppNativeState,
-) -> Result<(), String> {
+) -> ShortcutRegistrationStatus {
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
 
-    let next = RegisteredShortcuts {
-        start_capture: parse_tauri_shortcut(&map.start_capture),
-        start_region_record: parse_tauri_shortcut(&map.start_region_record),
-        quick_pin_clipboard: parse_tauri_shortcut(&map.quick_pin_clipboard),
-        toggle_pins_visibility: parse_tauri_shortcut(&map.toggle_pins_visibility),
+    let mut next = RegisteredShortcuts::default();
+    let mut errors: HashMap<String, String> = HashMap::new();
+
+    let mut try_bind = |field: &str, raw: &str| -> Option<Shortcut> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let Some(sc) = parse_tauri_shortcut(trimmed) else {
+            errors.insert(
+                field.to_string(),
+                format!("快捷键「{trimmed}」格式无法被系统识别"),
+            );
+            return None;
+        };
+        match gs.register(sc) {
+            Ok(()) => Some(sc),
+            Err(err) => {
+                errors.insert(
+                    field.to_string(),
+                    format!("热键「{trimmed}」已被系统或其他软件占用 ({err})"),
+                );
+                None
+            }
+        }
     };
 
-    for sc in [
-        next.start_capture,
-        next.start_region_record,
-        next.quick_pin_clipboard,
-        next.toggle_pins_visibility,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let _ = gs.register(sc);
-    }
+    next.start_capture = try_bind("startCapture", &map.start_capture);
+    next.start_region_record = try_bind("startRegionRecord", &map.start_region_record);
+    next.quick_pin_clipboard = try_bind("quickPinClipboard", &map.quick_pin_clipboard);
+    next.toggle_pins_visibility = try_bind("togglePinsVisibility", &map.toggle_pins_visibility);
+
+    let status = ShortcutRegistrationStatus {
+        ok: errors.is_empty(),
+        errors,
+    };
 
     if let Ok(mut guard) = state.active_shortcuts.lock() {
         *guard = next;
     };
-    Ok(())
+    if let Ok(mut status_guard) = state.shortcut_status.lock() {
+        *status_guard = status.clone();
+    };
+
+    status
 }
 
 #[tauri::command]
@@ -296,8 +547,26 @@ fn register_global_shortcuts(
     app: AppHandle,
     map: ShortcutConfig,
     state: State<'_, AppNativeState>,
-) -> Result<(), String> {
-    apply_global_shortcuts(&app, &map, &state)
+) -> Result<ShortcutRegistrationStatus, String> {
+    save_persisted_native_shortcuts(&app, &map);
+    Ok(apply_global_shortcuts(&app, &map, &state))
+}
+
+#[tauri::command]
+fn get_shortcut_registration_status(
+    state: State<'_, AppNativeState>,
+) -> Result<ShortcutRegistrationStatus, String> {
+    let guard = state
+        .shortcut_status
+        .lock()
+        .map_err(|e| e.to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn notify_history_updated(app: AppHandle) -> Result<(), String> {
+    let _ = app.emit("snaplite://history-updated", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -370,43 +639,109 @@ fn open_in_folder(file_path: String) -> Result<(), String> {
 }
 
 fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
+    let state = app.state::<AppNativeState>();
+    let initial_autostart = state.backend.get_launch_at_login().unwrap_or(false);
+
     let capture_now = MenuItem::with_id(app, "capture_now", "立即截图 (F1)", true, None::<&str>)?;
     let record_now =
         MenuItem::with_id(app, "record_now", "选框录制 MP4/GIF (F2)", true, None::<&str>)?;
-    let show_main = MenuItem::with_id(app, "show_main", "显示主设置窗口", true, None::<&str>)?;
+    let quick_pin = MenuItem::with_id(app, "quick_pin", "贴图剪贴板 (F3)", true, None::<&str>)?;
+    let toggle_pins =
+        MenuItem::with_id(app, "toggle_pins", "显示 / 隐藏所有贴图", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let launch_at_login = CheckMenuItem::with_id(
+        app,
+        "launch_at_login",
+        "开机自启动",
+        true,
+        initial_autostart,
+        None::<&str>,
+    )?;
+    let show_main = MenuItem::with_id(app, "show_main", "偏好设置...", true, None::<&str>)?;
     let quit_app = MenuItem::with_id(app, "quit_app", "退出 SnapLite", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&capture_now, &record_now, &show_main, &quit_app])?;
+
+    if let Ok(mut guard) = state.autostart_menu_item.lock() {
+        *guard = Some(launch_at_login.clone());
+    };
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &capture_now,
+            &record_now,
+            &quick_pin,
+            &toggle_pins,
+            &separator,
+            &launch_at_login,
+            &show_main,
+            &quit_app,
+        ],
+    )?;
 
     let tray_icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
 
     TrayIconBuilder::new()
         .icon(tray_icon)
-        .tooltip("SnapLite — F1 截图 · F2 录制 · F3 贴图")
+        .tooltip("SnapLite — 单击托盘或按 F1 截图 · 右键打开菜单")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
+            let should_trigger = matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            );
+            if should_trigger {
                 let app_handle = tray.app_handle();
-                if let Some(win) = app_handle.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
+                let st = app_handle.state::<AppNativeState>();
+                let now = now_epoch_ms();
+                let prev = st.last_tray_capture_ms.load(Ordering::Relaxed);
+                // 350ms 防抖保护：单击与双击左键均直接进入选区截图，且避免双击重复触发两次抓取
+                if now.saturating_sub(prev) >= 350 {
+                    st.last_tray_capture_ms.store(now, Ordering::Relaxed);
+                    trigger_warm_capture_overlay(app_handle, "capture");
                 }
             }
         })
         .on_menu_event(|app_handle, event| match event.id.as_ref() {
             "capture_now" => trigger_warm_capture_overlay(app_handle, "capture"),
             "record_now" => trigger_warm_capture_overlay(app_handle, "record"),
-            "show_main" => {
-                if let Some(win) = app_handle.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
+            "quick_pin" => trigger_quick_pin_action(app_handle),
+            "toggle_pins" => trigger_toggle_pins_action(app_handle),
+            "launch_at_login" => {
+                let st = app_handle.state::<AppNativeState>();
+                let desired = st
+                    .autostart_menu_item
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|item| item.is_checked().ok()))
+                    .unwrap_or(false);
+                match st.backend.set_launch_at_login(desired) {
+                    Ok(actual) => {
+                        if let Ok(guard) = st.autostart_menu_item.lock() {
+                            if let Some(ref item) = *guard {
+                                let _ = item.set_checked(actual);
+                            }
+                        };
+                        let _ = app_handle.emit("snaplite://autostart-changed", actual);
+                    }
+                    Err(_) => {
+                        let fallback = st.backend.get_launch_at_login().unwrap_or(false);
+                        if let Ok(guard) = st.autostart_menu_item.lock() {
+                            if let Some(ref item) = *guard {
+                                let _ = item.set_checked(fallback);
+                            }
+                        };
+                    }
                 }
             }
+            "show_main" => show_and_focus_main_window(app_handle),
             "quit_app" => {
                 app_handle.exit(0);
             }
@@ -423,8 +758,14 @@ pub fn run() {
         backend: create_platform_backend(),
         close_to_tray: AtomicBool::new(true),
         pins_visible: AtomicBool::new(true),
+        last_tray_capture_ms: AtomicU64::new(0),
         active_shortcuts: Mutex::new(RegisteredShortcuts::default()),
+        shortcut_status: Mutex::new(ShortcutRegistrationStatus {
+            ok: true,
+            errors: HashMap::new(),
+        }),
         prepared_overlay: Mutex::new(None),
+        autostart_menu_item: Mutex::new(None),
     };
 
     let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
@@ -437,29 +778,23 @@ pub fn run() {
             let Some(reg) = matched else {
                 return;
             };
+            let pressed_id = shortcut.id();
 
-            if reg.start_capture.as_ref() == Some(shortcut) {
+            if reg.start_capture.as_ref().map(|s| s.id()) == Some(pressed_id) {
                 trigger_warm_capture_overlay(app, "capture");
-            } else if reg.start_region_record.as_ref() == Some(shortcut) {
+            } else if reg.start_region_record.as_ref().map(|s| s.id()) == Some(pressed_id) {
                 trigger_warm_capture_overlay(app, "record");
-            } else if reg.quick_pin_clipboard.as_ref() == Some(shortcut) {
-                let _ = app.emit("snaplite://shortcut-action", "quick-pin");
-            } else if reg.toggle_pins_visibility.as_ref() == Some(shortcut) {
-                let next = !state.pins_visible.load(Ordering::Relaxed);
-                state.pins_visible.store(next, Ordering::Relaxed);
-                let _ = state.backend.set_all_pins_visible(next);
-                let _ = app.emit("snaplite://shortcut-action", "toggle-pins");
+            } else if reg.quick_pin_clipboard.as_ref().map(|s| s.id()) == Some(pressed_id) {
+                trigger_quick_pin_action(app);
+            } else if reg.toggle_pins_visibility.as_ref().map(|s| s.id()) == Some(pressed_id) {
+                trigger_toggle_pins_action(app);
             }
         })
         .build();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.unminimize();
-                let _ = win.set_focus();
-            }
+            show_and_focus_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(shortcut_plugin)
@@ -467,15 +802,10 @@ pub fn run() {
         .setup(|app| {
             setup_system_tray(app.handle())?;
 
-            // 注册默认全局快捷键 (F1 / F2 / F3 / Shift+F3)
-            let default_cfg = ShortcutConfig {
-                start_capture: "F1".into(),
-                start_region_record: "F2".into(),
-                quick_pin_clipboard: "F3".into(),
-                toggle_pins_visibility: "Shift+F3".into(),
-            };
+            // 启动时直接读取用户持久化的全局快捷键（若未自定义则使用默认 F1 / F2 / F3 / Shift+F3）
+            let startup_cfg = load_persisted_native_shortcuts(app.handle());
             let state = app.state::<AppNativeState>();
-            let _ = apply_global_shortcuts(app.handle(), &default_cfg, &state);
+            let _ = apply_global_shortcuts(app.handle(), &startup_cfg, &state);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -489,7 +819,7 @@ pub fn run() {
                 }
             } else if window.label() == "capture-overlay" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
-                    // 暖覆盖层永远只隐藏不销毁，确保下次 F1 < 50ms 瞬时唤醒
+                    // 暖覆盖层永远只隐藏不销毁，确保下次快捷键或单击托盘 < 50ms 瞬时唤醒
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -508,8 +838,12 @@ pub fn run() {
             resume_recording,
             stop_recording,
             copy_image_to_clipboard,
+            get_launch_at_login,
+            set_launch_at_login,
             save_media_file,
             register_global_shortcuts,
+            get_shortcut_registration_status,
+            notify_history_updated,
             set_close_to_tray,
             trigger_capture_overlay,
             consume_prepared_overlay,

@@ -613,7 +613,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         </div>
       )}
 
-      {/* 悬停窗口自动吸附高亮边框 */}
+      {/* 悬停窗口自动吸附高亮边框（高分屏 CSS 逻辑坐标对齐，支持顶边防裁切角标与单击即锁定） */}
       {!selection && snappedWindow && (
         <div
           data-testid="window-snap-highlight"
@@ -623,12 +623,18 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
             width: snappedWindow.rect.width,
             height: snappedWindow.rect.height,
           }}
-          className="pointer-events-none fixed border-2 border-sky-400 shadow-[0_0_0_1px_rgba(14,165,233,0.35)]"
+          className="pointer-events-none fixed border-2 border-sky-400 ring-1 ring-slate-950/70 shadow-[0_0_0_1px_rgba(56,189,248,0.45),0_8px_24px_rgba(2,132,199,0.22)]"
         >
-          <div className="absolute -top-6 left-0 flex items-center gap-1.5 rounded bg-slate-900/92 px-2 py-0.5 text-[11px] font-medium text-sky-300 shadow">
-            <span>{snappedWindow.title}</span>
-            <span aria-hidden="true">·</span>
-            <span className="font-mono tabular-nums text-slate-300">
+          <div
+            className={`absolute flex max-w-[min(92vw,520px)] items-center gap-1.5 rounded bg-slate-900/94 px-2 py-0.5 text-[11px] font-medium text-sky-300 shadow-md ${
+              snappedWindow.rect.y < 28 ? 'left-1.5 top-1.5' : '-top-6 left-0'
+            }`}
+          >
+            <span className="truncate">{snappedWindow.title}</span>
+            <span aria-hidden="true" className="shrink-0 text-slate-500">
+              ·
+            </span>
+            <span className="shrink-0 font-mono tabular-nums text-slate-200">
               {snappedWindow.rect.width} × {snappedWindow.rect.height}
             </span>
           </div>

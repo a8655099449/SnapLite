@@ -101,4 +101,18 @@ impl PlatformCaptureBackend for MacOsCaptureBackend {
             "macOS clipboard stub: wire NSPasteboard writeObjects",
         ))
     }
+
+    fn pin_clipboard_image(&self) -> PlatformResult<Option<PinCreated>> {
+        Ok(None)
+    }
+
+    fn get_launch_at_login(&self) -> PlatformResult<bool> {
+        Ok(false)
+    }
+
+    fn set_launch_at_login(&self, _enabled: bool) -> PlatformResult<bool> {
+        Err(PlatformError::PlatformNotSupported(
+            "macOS launch at login stub: wire SMAppService mainApp",
+        ))
+    }
 }

@@ -66,16 +66,74 @@ export function savePersistedSettings(settings: AppSettings): void {
   safeStorage.setJSON(SETTINGS_STORAGE_KEY, settings);
 }
 
-export function loadPersistedHistory(): HistoryEntry[] {
-  const items = safeStorage.getJSON<HistoryEntry[]>(HISTORY_STORAGE_KEY, []);
+export function loadPersistedHistory(storage = safeStorage): HistoryEntry[] {
+  const items = storage.getJSON<HistoryEntry[]>(HISTORY_STORAGE_KEY, []);
   return Array.isArray(items) ? items : [];
 }
 
-export function savePersistedHistory(entries: HistoryEntry[]): void {
-  // 仅持久化轻量缩略图记录，避免大体积视频塞满本地存储配额
-  const trimmed = entries.slice(0, MAX_HISTORY_ITEMS).map((item) => ({
+export function sanitizeHistoryEntryForStorage(item: HistoryEntry): HistoryEntry {
+  return {
     ...item,
     previewUrl: item.previewUrl.startsWith('blob:') ? item.thumbnailUrl : item.previewUrl,
-  }));
-  safeStorage.setJSON(HISTORY_STORAGE_KEY, trimmed);
+  };
+}
+
+export function mergeHistoryEntries(
+  existing: HistoryEntry[],
+  incoming: HistoryEntry | HistoryEntry[],
+  maxItems = MAX_HISTORY_ITEMS
+): HistoryEntry[] {
+  const incomingList = Array.isArray(incoming) ? incoming : [incoming];
+  const byId = new Map<string, HistoryEntry>();
+  for (const entry of [...incomingList, ...existing]) {
+    if (!entry || !entry.id) continue;
+    if (!byId.has(entry.id)) {
+      byId.set(entry.id, sanitizeHistoryEntryForStorage(entry));
+    }
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, maxItems);
+}
+
+export function savePersistedHistory(entries: HistoryEntry[], storage = safeStorage): void {
+  // 仅持久化轻量缩略图记录，避免大体积视频塞满本地存储配额
+  const trimmed = entries.slice(0, MAX_HISTORY_ITEMS).map(sanitizeHistoryEntryForStorage);
+  storage.setJSON(HISTORY_STORAGE_KEY, trimmed);
+}
+
+/**
+ * 跨窗口原子合并写入单条历史记录：
+ * 每次写入前先读取最新本地存储并按 id 去重合并，彻底杜绝后台常驻的 main 设置窗用旧快照覆盖 capture-overlay 刚生成的截图记录。
+ */
+export function upsertPersistedHistoryEntry(
+  entry: HistoryEntry,
+  storage = safeStorage
+): HistoryEntry[] {
+  const latest = loadPersistedHistory(storage);
+  const merged = mergeHistoryEntries(latest, entry, MAX_HISTORY_ITEMS);
+  storage.setJSON(HISTORY_STORAGE_KEY, merged);
+  return merged;
+}
+
+export function removePersistedHistoryEntry(id: string, storage = safeStorage): HistoryEntry[] {
+  const latest = loadPersistedHistory(storage);
+  const next = latest.filter((item) => item.id !== id);
+  storage.setJSON(HISTORY_STORAGE_KEY, next);
+  return next;
+}
+
+export function removePersistedHistoryByFilePath(
+  filePath: string,
+  storage = safeStorage
+): HistoryEntry[] {
+  const latest = loadPersistedHistory(storage);
+  const next = latest.filter((item) => item.filePath !== filePath);
+  storage.setJSON(HISTORY_STORAGE_KEY, next);
+  return next;
+}
+
+export function clearPersistedHistory(storage = safeStorage): HistoryEntry[] {
+  storage.setJSON(HISTORY_STORAGE_KEY, []);
+  return [];
 }
