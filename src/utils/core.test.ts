@@ -306,9 +306,9 @@ test('StreamingGifEncoder generates valid GIF89a animated binary stream', () => 
   assert.equal(bytes[bytes.length - 1], 0x3b);
 });
 
-test('Tauri v2 client resources, binary icons, capabilities, and version sync are complete', () => {
+test('Tauri v2 client resources, binary icons, capabilities, workflow, and version sync are complete', () => {
   const root = process.cwd();
-  assert.equal(APP_VERSION, '0.1.1');
+  assert.equal(APP_VERSION, '0.1.2');
 
   // 1. package.json 版本同步且严禁引入重型/违规依赖
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
@@ -345,7 +345,7 @@ test('Tauri v2 client resources, binary icons, capabilities, and version sync ar
   assert.ok(cap.permissions.includes('dialog:allow-save'));
   assert.ok(cap.permissions.includes('global-shortcut:allow-register'));
 
-  // 4. 全套二进制应用图标文件头（PNG / ICO / ICNS）合法性校验
+  // 4. 全套二进制应用图标文件头（PNG / Win32 3.00 DIB ICO / ICNS）合法性校验
   for (const pngName of ['32x32.png', '128x128.png', '128x128@2x.png', 'icon.png']) {
     const buf = fs.readFileSync(path.join(root, 'src-tauri/icons', pngName));
     assert.ok(buf.length > 100, `${pngName} should not be empty`);
@@ -359,16 +359,28 @@ test('Tauri v2 client resources, binary icons, capabilities, and version sync ar
   const icoBuf = fs.readFileSync(path.join(root, 'src-tauri/icons/icon.ico'));
   assert.equal(icoBuf.readUInt16LE(0), 0);
   assert.equal(icoBuf.readUInt16LE(2), 1); // ICO type = 1
-  assert.ok(icoBuf.readUInt16LE(4) >= 2); // multi-res entries
+  assert.equal(icoBuf.readUInt16LE(4), 6); // 16, 24, 32, 48, 64 (DIB) + 256 (PNG)
+  const firstEntryOffset = icoBuf.readUInt32LE(6 + 12);
+  assert.equal(icoBuf.readUInt32LE(firstEntryOffset), 40); // BITMAPINFOHEADER biSize = 40 (Win32 3.00 DIB)
 
   const icnsBuf = fs.readFileSync(path.join(root, 'src-tauri/icons/icon.icns'));
   assert.equal(icnsBuf.subarray(0, 4).toString('ascii'), 'icns');
 
-  // 5. 版本更新说明文档与 GitHub Actions 打包流水线存在且合规
+  // 5. 版本更新说明文档与 GitHub Actions 无锁文件兼容校验
   const releaseDoc = fs.readFileSync(
     path.join(root, `docs/releases/v${APP_VERSION}.md`),
     'utf8'
   );
   assert.ok(releaseDoc.includes('### 本次更新内容'));
-  assert.ok(fs.existsSync(path.join(root, '.github/workflows/release-tauri.yml')));
+
+  const workflowYml = fs.readFileSync(
+    path.join(root, '.github/workflows/release-tauri.yml'),
+    'utf8'
+  );
+  assert.equal(
+    workflowYml.includes('cache: npm'),
+    false,
+    'Workflow must not use cache: npm because AI Studio exports omit package-lock.json'
+  );
+  assert.ok(workflowYml.includes('Test-Path "package-lock.json"'));
 });

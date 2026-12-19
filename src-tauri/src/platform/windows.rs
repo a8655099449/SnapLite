@@ -614,7 +614,7 @@ fn spawn_native_layered_pin_window(
                 cbWndExtra: 0,
                 hInstance: hinstance,
                 hIcon: 0,
-                hCursor: LoadCursorW(0, IDC_SIZEALL),
+                hCursor: LoadCursorW(0, IDC_SIZEALL_ID as *const u16),
                 hbrBackground: 0,
                 lpszMenuName: std::ptr::null(),
                 lpszClassName: class_name.as_ptr(),

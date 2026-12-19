@@ -39,12 +39,12 @@ cargo tauri build
 ```
 
 打包产物位于：
-- NSIS 安装包：`src-tauri/target/release/bundle/nsis/SnapLite_0.1.1_x64-setup.exe`
-- MSI 安装包：`src-tauri/target/release/bundle/msi/SnapLite_0.1.1_x64_en-US.msi`
+- NSIS 安装包：`src-tauri/target/release/bundle/nsis/SnapLite_0.1.2_x64-setup.exe`
+- MSI 安装包：`src-tauri/target/release/bundle/msi/SnapLite_0.1.2_x64_en-US.msi`
 
 ---
 
 ## GitHub Actions 云端一键打包
 
 仓库已内置 [`.github/workflows/release-tauri.yml`](.github/workflows/release-tauri.yml)：
-- 推送 `v*` 标签（例如 `git tag v0.1.1 && git push origin v0.1.1`）或在 GitHub Actions 页面点击 **Run workflow**，即可自动在 `windows-latest` 云端编译 `.exe` 与 `.msi` 安装包并生成 `SHA256SUMS.txt` 校验文件。
+- 在 GitHub 仓库的 **Actions** 页面点击 **Run workflow**（完成后直接在页面底部 **Artifacts** 下载 `.exe` 与 `.msi` 安装包，或勾选 `publish_release` 一键发布到 Releases），也可推送 `v*` 标签（如 `git tag v0.1.2 && git push origin v0.1.2`）自动触发发布。

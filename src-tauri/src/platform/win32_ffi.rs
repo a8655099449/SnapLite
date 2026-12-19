@@ -44,7 +44,7 @@ pub const GMEM_MOVEABLE: UINT = 0x0002;
 pub const CF_DIB: UINT = 8;
 
 pub const CS_DBLCLKS: UINT = 0x0008;
-pub const IDC_SIZEALL: *const u16 = 32646 as *const u16;
+pub const IDC_SIZEALL_ID: usize = 32646;
 
 pub const WS_POPUP: DWORD = 0x80000000;
 pub const WS_VISIBLE: DWORD = 0x10000000;
