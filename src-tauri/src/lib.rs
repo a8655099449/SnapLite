@@ -1,8 +1,12 @@
 pub mod platform;
 
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Command;
+use std::str::FromStr;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
 use platform::{
     create_platform_backend, CaptureFrame, CaptureRect, PermissionState, PinCreated,
@@ -11,14 +15,36 @@ use platform::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::{
+    image::Image,
     menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
-    AppHandle, Manager, State, WindowEvent,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, WindowEvent,
 };
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+
+#[derive(Debug, Clone, Default)]
+pub struct RegisteredShortcuts {
+    pub start_capture: Option<Shortcut>,
+    pub start_region_record: Option<Shortcut>,
+    pub quick_pin_clipboard: Option<Shortcut>,
+    pub toggle_pins_visibility: Option<Shortcut>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedOverlayPayload {
+    pub frame: CaptureFrame,
+    pub windows: Vec<WindowRectInfo>,
+    pub intent: String,
+}
 
 pub struct AppNativeState {
     pub backend: Box<dyn PlatformCaptureBackend>,
     pub close_to_tray: AtomicBool,
+    pub pins_visible: AtomicBool,
+    pub active_shortcuts: Mutex<RegisteredShortcuts>,
+    pub prepared_overlay: Mutex<Option<PreparedOverlayPayload>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +61,52 @@ pub struct ShortcutConfig {
 pub struct SaveMediaResult {
     pub saved: bool,
     pub path: Option<String>,
+}
+
+fn parse_tauri_shortcut(raw: &str) -> Option<Shortcut> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed
+        .split('+')
+        .map(|part| match part.trim() {
+            "Esc" => "Escape",
+            "Meta" => "Super",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    Shortcut::from_str(&normalized).ok()
+}
+
+/// 预抓取干净桌面快照与可视窗口列表，随后瞬时 (< 50ms) 唤醒预热的 `capture-overlay` 全屏覆盖层窗口
+pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
+    if let Some(overlay) = app.get_webview_window("capture-overlay") {
+        let _ = overlay.hide();
+    }
+
+    let state = app.state::<AppNativeState>();
+    let frame_res = state.backend.capture_screen(None);
+    let windows = state.backend.list_capturable_windows().unwrap_or_default();
+
+    if let Ok(frame) = frame_res {
+        if let Ok(mut guard) = state.prepared_overlay.lock() {
+            *guard = Some(PreparedOverlayPayload {
+                frame,
+                windows,
+                intent: intent.to_string(),
+            });
+        }
+    }
+
+    if let Some(overlay) = app.get_webview_window("capture-overlay") {
+        let _ = overlay.set_ignore_cursor_events(false);
+        let _ = overlay.show();
+        let _ = overlay.set_focus();
+    }
+
+    let _ = app.emit("snaplite://overlay-activate", intent.to_string());
 }
 
 #[tauri::command]
@@ -143,31 +215,89 @@ fn copy_image_to_clipboard(
 }
 
 #[tauri::command]
-fn save_media_file(
+async fn save_media_file(
+    app: AppHandle,
     bytes: Vec<u8>,
     default_name: String,
     ext: String,
 ) -> Result<SaveMediaResult, String> {
-    let mut dir = std::env::temp_dir();
-    dir.push("SnapLite");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let safe_ext = ext.trim_start_matches('.').to_lowercase();
+    let clean_base = default_name
+        .trim_end_matches(&format!(".{safe_ext}"))
+        .to_string();
+    let suggested_name = format!("{clean_base}.{safe_ext}");
+    let filter_label = format!("{} File", safe_ext.to_uppercase());
 
-    let safe_ext = ext.trim_start_matches('.');
-    let file_name = format!("{default_name}.{safe_ext}");
-    let mut target: PathBuf = dir;
-    target.push(file_name);
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_file_name(&suggested_name)
+            .add_filter(&filter_label, &[safe_ext.as_str()])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
-    fs::write(&target, bytes).map_err(|e| e.to_string())?;
+    let Some(file_path) = picked else {
+        // 用户主动点击取消，严格返回 saved: false 不触发意外写盘
+        return Ok(SaveMediaResult {
+            saved: false,
+            path: None,
+        });
+    };
+
+    let target_path = file_path.into_path().map_err(|e| e.to_string())?;
+    if let Some(parent) = target_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&target_path, bytes).map_err(|e| e.to_string())?;
+
     Ok(SaveMediaResult {
         saved: true,
-        path: Some(target.to_string_lossy().to_string()),
+        path: Some(target_path.to_string_lossy().to_string()),
     })
 }
 
-#[tauri::command]
-fn register_global_shortcuts(_map: ShortcutConfig) -> Result<(), String> {
-    // 桌面端全局快捷键绑定入口：触发后直接调用 show_warm_capture_overlay 实现 < 50ms 秒开选区
+fn apply_global_shortcuts(
+    app: &AppHandle,
+    map: &ShortcutConfig,
+    state: &AppNativeState,
+) -> Result<(), String> {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+
+    let next = RegisteredShortcuts {
+        start_capture: parse_tauri_shortcut(&map.start_capture),
+        start_region_record: parse_tauri_shortcut(&map.start_region_record),
+        quick_pin_clipboard: parse_tauri_shortcut(&map.quick_pin_clipboard),
+        toggle_pins_visibility: parse_tauri_shortcut(&map.toggle_pins_visibility),
+    };
+
+    for sc in [
+        next.start_capture,
+        next.start_region_record,
+        next.quick_pin_clipboard,
+        next.toggle_pins_visibility,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = gs.register(sc);
+    }
+
+    if let Ok(mut guard) = state.active_shortcuts.lock() {
+        *guard = next;
+    }
     Ok(())
+}
+
+#[tauri::command]
+fn register_global_shortcuts(
+    app: AppHandle,
+    map: ShortcutConfig,
+    state: State<'_, AppNativeState>,
+) -> Result<(), String> {
+    apply_global_shortcuts(&app, &map, &state)
 }
 
 #[tauri::command]
@@ -176,24 +306,101 @@ fn set_close_to_tray(enabled: bool, state: State<'_, AppNativeState>) -> Result<
     Ok(())
 }
 
-/// 唤醒预热隐藏的单例覆盖层窗口（避免每次新建 WebView 带来的 300ms+ 冷启动开销）
-pub fn show_warm_capture_overlay(app: &AppHandle) {
+#[tauri::command]
+fn trigger_capture_overlay(app: AppHandle, intent: Option<String>) -> Result<(), String> {
+    let mode = intent.unwrap_or_else(|| "capture".to_string());
+    trigger_warm_capture_overlay(&app, &mode);
+    Ok(())
+}
+
+#[tauri::command]
+fn consume_prepared_overlay(
+    state: State<'_, AppNativeState>,
+) -> Result<Option<PreparedOverlayPayload>, String> {
+    let mut guard = state
+        .prepared_overlay
+        .lock()
+        .map_err(|e| e.to_string())?;
+    Ok(guard.take())
+}
+
+#[tauri::command]
+fn hide_capture_overlay(app: AppHandle) -> Result<(), String> {
     if let Some(overlay) = app.get_webview_window("capture-overlay") {
-        let _ = overlay.show();
-        let _ = overlay.set_focus();
+        let _ = overlay.set_ignore_cursor_events(false);
+        let _ = overlay.hide();
     }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_overlay_click_through(app: AppHandle, ignore: bool) -> Result<(), String> {
+    if let Some(overlay) = app.get_webview_window("capture-overlay") {
+        let _ = overlay.set_ignore_cursor_events(ignore);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_in_folder(file_path: String) -> Result<(), String> {
+    if file_path.trim().is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(format!("/select,{file_path}"))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-R", &file_path])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Some(parent) = std::path::Path::new(&file_path).parent() {
+            let _ = Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
+    Ok(())
 }
 
 fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
-    let show_main = MenuItem::with_id(app, "show_main", "显示主窗口", true, None::<&str>)?;
     let capture_now = MenuItem::with_id(app, "capture_now", "立即截图 (F1)", true, None::<&str>)?;
+    let record_now =
+        MenuItem::with_id(app, "record_now", "选框录制 MP4/GIF (F2)", true, None::<&str>)?;
+    let show_main = MenuItem::with_id(app, "show_main", "显示主设置窗口", true, None::<&str>)?;
     let quit_app = MenuItem::with_id(app, "quit_app", "退出 SnapLite", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&capture_now, &show_main, &quit_app])?;
+    let menu = Menu::with_items(app, &[&capture_now, &record_now, &show_main, &quit_app])?;
+
+    let tray_icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
 
     TrayIconBuilder::new()
+        .icon(tray_icon)
+        .tooltip("SnapLite — F1 截图 · F2 录制 · F3 贴图")
         .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app_handle = tray.app_handle();
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+        })
         .on_menu_event(|app_handle, event| match event.id.as_ref() {
-            "capture_now" => show_warm_capture_overlay(app_handle),
+            "capture_now" => trigger_warm_capture_overlay(app_handle, "capture"),
+            "record_now" => trigger_warm_capture_overlay(app_handle, "record"),
             "show_main" => {
                 if let Some(win) = app_handle.get_webview_window("main") {
                     let _ = win.show();
@@ -215,12 +422,53 @@ pub fn run() {
     let native_state = AppNativeState {
         backend: create_platform_backend(),
         close_to_tray: AtomicBool::new(true),
+        pins_visible: AtomicBool::new(true),
+        active_shortcuts: Mutex::new(RegisteredShortcuts::default()),
+        prepared_overlay: Mutex::new(None),
     };
 
+    let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
+        .with_handler(|app, shortcut, event| {
+            if event.state != ShortcutState::Pressed {
+                return;
+            }
+            let state = app.state::<AppNativeState>();
+            let matched = state.active_shortcuts.lock().ok().map(|s| s.clone());
+            let Some(reg) = matched else {
+                return;
+            };
+
+            if reg.start_capture.as_ref() == Some(shortcut) {
+                trigger_warm_capture_overlay(app, "capture");
+            } else if reg.start_region_record.as_ref() == Some(shortcut) {
+                trigger_warm_capture_overlay(app, "record");
+            } else if reg.quick_pin_clipboard.as_ref() == Some(shortcut) {
+                let _ = app.emit("snaplite://shortcut-action", "quick-pin");
+            } else if reg.toggle_pins_visibility.as_ref() == Some(shortcut) {
+                let next = !state.pins_visible.load(Ordering::Relaxed);
+                state.pins_visible.store(next, Ordering::Relaxed);
+                let _ = state.backend.set_all_pins_visible(next);
+                let _ = app.emit("snaplite://shortcut-action", "toggle-pins");
+            }
+        })
+        .build();
+
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(shortcut_plugin)
         .manage(native_state)
         .setup(|app| {
             setup_system_tray(app.handle())?;
+
+            // 注册默认全局快捷键 (F1 / F2 / F3 / Shift+F3)
+            let default_cfg = ShortcutConfig {
+                start_capture: "F1".into(),
+                start_region_record: "F2".into(),
+                quick_pin_clipboard: "F3".into(),
+                toggle_pins_visibility: "Shift+F3".into(),
+            };
+            let state = app.state::<AppNativeState>();
+            let _ = apply_global_shortcuts(app.handle(), &default_cfg, &state);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -231,6 +479,12 @@ pub fn run() {
                         api.prevent_close();
                         let _ = window.hide();
                     }
+                }
+            } else if window.label() == "capture-overlay" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    // 暖覆盖层永远只隐藏不销毁，确保下次 F1 < 50ms 瞬时唤醒
+                    api.prevent_close();
+                    let _ = window.hide();
                 }
             }
         })
@@ -249,7 +503,12 @@ pub fn run() {
             copy_image_to_clipboard,
             save_media_file,
             register_global_shortcuts,
-            set_close_to_tray
+            set_close_to_tray,
+            trigger_capture_overlay,
+            consume_prepared_overlay,
+            hide_capture_overlay,
+            set_overlay_click_through,
+            open_in_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running SnapLite desktop application");

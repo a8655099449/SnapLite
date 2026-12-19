@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
-import { bumpBase10Version, compareVersions } from '../constants/version';
+import { APP_VERSION, bumpBase10Version, compareVersions } from '../constants/version';
 import { formatColorValue, hexToRgb, isLightColor, rgbToHex } from './color';
 import {
   clampRectToViewport,
@@ -302,4 +304,71 @@ test('StreamingGifEncoder generates valid GIF89a animated binary stream', () => 
   const magic = new TextDecoder().decode(bytes.subarray(0, 6));
   assert.equal(magic, 'GIF89a');
   assert.equal(bytes[bytes.length - 1], 0x3b);
+});
+
+test('Tauri v2 client resources, binary icons, capabilities, and version sync are complete', () => {
+  const root = process.cwd();
+  assert.equal(APP_VERSION, '0.1.1');
+
+  // 1. package.json 版本同步且严禁引入重型/违规依赖
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.equal(pkg.version, APP_VERSION);
+  const allDeps = { ...pkg.dependencies, ...pkg.devDependencies };
+  for (const banned of [
+    '@tauri-apps/api',
+    '@tauri-apps/cli',
+    'electron',
+    'ffmpeg',
+    '@ffmpeg/ffmpeg',
+    'html2canvas',
+  ]) {
+    assert.equal(banned in allDeps, false, `Banned dependency present: ${banned}`);
+  }
+
+  // 2. tauri.conf.json 与 Cargo.toml 版本同步 + 双窗配置校验
+  const tauriConf = JSON.parse(
+    fs.readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8')
+  );
+  assert.equal(tauriConf.version, APP_VERSION);
+  assert.equal(tauriConf.app.withGlobalTauri, true);
+  const windowLabels = (tauriConf.app.windows as Array<{ label: string }>).map((w) => w.label);
+  assert.deepEqual(windowLabels, ['main', 'capture-overlay']);
+
+  const cargoToml = fs.readFileSync(path.join(root, 'src-tauri/Cargo.toml'), 'utf8');
+  assert.ok(cargoToml.includes(`version = "${APP_VERSION}"`));
+
+  // 3. Tauri v2 ACL capabilities/default.json 授权完整
+  const cap = JSON.parse(
+    fs.readFileSync(path.join(root, 'src-tauri/capabilities/default.json'), 'utf8')
+  );
+  assert.deepEqual(cap.windows, ['main', 'capture-overlay']);
+  assert.ok(cap.permissions.includes('dialog:allow-save'));
+  assert.ok(cap.permissions.includes('global-shortcut:allow-register'));
+
+  // 4. 全套二进制应用图标文件头（PNG / ICO / ICNS）合法性校验
+  for (const pngName of ['32x32.png', '128x128.png', '128x128@2x.png', 'icon.png']) {
+    const buf = fs.readFileSync(path.join(root, 'src-tauri/icons', pngName));
+    assert.ok(buf.length > 100, `${pngName} should not be empty`);
+    assert.deepEqual(
+      Array.from(buf.subarray(0, 8)),
+      [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+      `${pngName} invalid PNG signature`
+    );
+  }
+
+  const icoBuf = fs.readFileSync(path.join(root, 'src-tauri/icons/icon.ico'));
+  assert.equal(icoBuf.readUInt16LE(0), 0);
+  assert.equal(icoBuf.readUInt16LE(2), 1); // ICO type = 1
+  assert.ok(icoBuf.readUInt16LE(4) >= 2); // multi-res entries
+
+  const icnsBuf = fs.readFileSync(path.join(root, 'src-tauri/icons/icon.icns'));
+  assert.equal(icnsBuf.subarray(0, 4).toString('ascii'), 'icns');
+
+  // 5. 版本更新说明文档与 GitHub Actions 打包流水线存在且合规
+  const releaseDoc = fs.readFileSync(
+    path.join(root, `docs/releases/v${APP_VERSION}.md`),
+    'utf8'
+  );
+  assert.ok(releaseDoc.includes('### 本次更新内容'));
+  assert.ok(fs.existsSync(path.join(root, '.github/workflows/release-tauri.yml')));
 });

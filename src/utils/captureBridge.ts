@@ -13,12 +13,19 @@ import { getSimulatedDesktopWindows } from './desktopSceneRenderer';
 import { StreamingGifEncoder } from './gifEncoder';
 
 type TauriInvokeFn = <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+type TauriListenFn = <T = unknown>(
+  event: string,
+  handler: (event: { event: string; payload: T }) => void
+) => Promise<() => void>;
 
 declare global {
   interface Window {
     __TAURI__?: {
       core?: {
         invoke?: TauriInvokeFn;
+      };
+      event?: {
+        listen?: TauriListenFn;
       };
     };
     __TAURI_INTERNALS__?: {
@@ -52,6 +59,22 @@ export function getTauriInvoke(): TauriInvokeFn | null {
 
 export function isTauriDesktopRuntime(): boolean {
   return getTauriInvoke() !== null;
+}
+
+export function isTauriOverlayWindow(): boolean {
+  if (typeof window === 'undefined') return false;
+  return new URLSearchParams(window.location.search).get('overlay') === '1';
+}
+
+export async function listenTauriEvent<T = unknown>(
+  eventName: string,
+  onPayload: (payload: T) => void
+): Promise<() => void> {
+  const listen = typeof window !== 'undefined' ? window.__TAURI__?.event?.listen : undefined;
+  if (typeof listen !== 'function') {
+    return () => {};
+  }
+  return listen<T>(eventName, (ev) => onPayload(ev.payload));
 }
 
 // Web 预览模式注册的实时桌面画布数据源
@@ -640,5 +663,47 @@ export const captureBridge = {
     if (invoke) {
       await invoke<void>('set_close_to_tray', { enabled });
     }
+  },
+
+  async triggerNativeCaptureOverlay(intent: 'capture' | 'record' = 'capture'): Promise<boolean> {
+    const invoke = getTauriInvoke();
+    if (!invoke) return false;
+    await invoke<void>('trigger_capture_overlay', { intent });
+    return true;
+  },
+
+  async consumePreparedOverlay(): Promise<{
+    frame: CaptureFrame;
+    windows: WindowRectInfo[];
+    intent: string;
+  } | null> {
+    const invoke = getTauriInvoke();
+    if (!invoke) return null;
+    return invoke<{
+      frame: CaptureFrame;
+      windows: WindowRectInfo[];
+      intent: string;
+    } | null>('consume_prepared_overlay');
+  },
+
+  async hideCaptureOverlay(): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('hide_capture_overlay');
+    }
+  },
+
+  async setOverlayClickThrough(ignore: boolean): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('set_overlay_click_through', { ignore });
+    }
+  },
+
+  async openInFolder(filePath: string): Promise<boolean> {
+    const invoke = getTauriInvoke();
+    if (!invoke) return false;
+    await invoke<void>('open_in_folder', { filePath });
+    return true;
   },
 };

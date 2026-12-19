@@ -68,6 +68,10 @@ impl PlatformCaptureBackend for MacOsCaptureBackend {
         ))
     }
 
+    fn set_all_pins_visible(&self, _visible: bool) -> PlatformResult<()> {
+        Ok(())
+    }
+
     fn start_recording(&self, _options: StartRecordingOptions) -> PlatformResult<RecordingStarted> {
         Err(PlatformError::PlatformNotSupported(
             "macOS recording stub: wire ScreenCaptureKit SCStream + AVAssetWriter / gif crate",

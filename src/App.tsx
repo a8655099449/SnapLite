@@ -46,6 +46,9 @@ import {
   captureBridge,
   dataUrlToUint8Array,
   getWebSessionEstimatedBytes,
+  isTauriDesktopRuntime,
+  isTauriOverlayWindow,
+  listenTauriEvent,
   registerWebDesktopCanvasSource,
   tryCaptureDisplayMediaFrame,
 } from './utils/captureBridge';
@@ -72,6 +75,9 @@ interface ActiveRecordingState {
 }
 
 export default function App() {
+  const isDesktopRuntime = isTauriDesktopRuntime();
+  const isOverlayWindow = isDesktopRuntime && isTauriOverlayWindow();
+
   const [settings, setSettings] = useState<AppSettings>(() => loadPersistedSettings());
   const [history, setHistory] = useState<HistoryEntry[]>(() => loadPersistedHistory());
   const [isDarkResolved, setIsDarkResolved] = useState<boolean>(true);
@@ -129,11 +135,11 @@ export default function App() {
       const root = document.documentElement;
       if (dark) {
         root.classList.add('dark');
-        root.style.backgroundColor = '#0b0e14';
+        root.style.backgroundColor = isOverlayWindow ? 'transparent' : '#0b0e14';
         root.style.colorScheme = 'dark';
       } else {
         root.classList.remove('dark');
-        root.style.backgroundColor = '#f4f6f9';
+        root.style.backgroundColor = isOverlayWindow ? 'transparent' : '#f4f6f9';
         root.style.colorScheme = 'light';
       }
     };
@@ -142,7 +148,7 @@ export default function App() {
     const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
     mq?.addEventListener?.('change', applyTheme);
     return () => mq?.removeEventListener?.('change', applyTheme);
-  }, [settings]);
+  }, [settings, isOverlayWindow]);
 
   // 持久化历史记录
   useEffect(() => {
@@ -227,6 +233,11 @@ export default function App() {
   const openCaptureOverlay = useCallback(
     async (intent: 'capture' | 'record' = 'capture') => {
       if (recordingState) return;
+      // 桌面端主窗口点击截图/录制时，直接唤醒全屏预热透明覆盖层窗口
+      if (isDesktopRuntime && !isOverlayWindow) {
+        await captureBridge.triggerNativeCaptureOverlay(intent);
+        return;
+      }
       const wins = customScreenFrame
         ? []
         : await captureBridge.listCapturableWindows();
@@ -234,8 +245,40 @@ export default function App() {
       setSettingsModal((prev) => ({ ...prev, open: false }));
       setCaptureOverlayState({ open: true, intent });
     },
-    [recordingState, customScreenFrame]
+    [recordingState, isDesktopRuntime, isOverlayWindow, customScreenFrame]
   );
+
+  // Tauri 桌面端暖覆盖层窗口 (?overlay=1) 接收预抓取的全屏快照与窗口列表并瞬时展开选区
+  useEffect(() => {
+    if (!isDesktopRuntime || !isOverlayWindow) return;
+
+    const loadPrepared = async (fallbackIntent: 'capture' | 'record' = 'capture') => {
+      const prepared = await captureBridge.consumePreparedOverlay();
+      if (!prepared) return;
+      const img = new Image();
+      img.onload = () => {
+        setCustomScreenFrame(img);
+        setCapturableWindows(prepared.windows);
+        setCaptureOverlayState({
+          open: true,
+          intent: prepared.intent === 'record' ? 'record' : fallbackIntent,
+        });
+      };
+      img.src = prepared.frame.dataUrl;
+    };
+
+    void loadPrepared('capture');
+    let unlisten: (() => void) | null = null;
+    void listenTauriEvent<string>('snaplite://overlay-activate', (intent) => {
+      void loadPrepared(intent === 'record' ? 'record' : 'capture');
+    }).then((fn) => {
+      unlisten = fn;
+    });
+
+    return () => {
+      unlisten?.();
+    };
+  }, [isDesktopRuntime, isOverlayWindow]);
 
   // 创建屏幕贴图（Pin）
   const createPinFromDataUrl = useCallback(
@@ -272,9 +315,15 @@ export default function App() {
         title,
       };
 
-      setPins((prev) => [...prev, newPin]);
+      // 桌面端已由 Rust 创建真正的 Win32 Layered 位图置顶窗，无需再渲染 WebView 内 DOM 贴图
+      if (!isDesktopRuntime) {
+        setPins((prev) => [...prev, newPin]);
+      }
       setPinsHidden(false);
       setCaptureOverlayState({ open: false, intent: 'capture' });
+      if (isOverlayWindow) {
+        void captureBridge.hideCaptureOverlay();
+      }
 
       if (addToHistory) {
         const bytes = dataUrlToUint8Array(dataUrl);
@@ -293,7 +342,7 @@ export default function App() {
       }
       showToast('已贴到屏幕（滚轮缩放 · Ctrl+滚轮调透明度 · 右键菜单）');
     },
-    [settings.namingTemplate, appendHistory, showToast]
+    [settings.namingTemplate, isDesktopRuntime, isOverlayWindow, appendHistory, showToast]
   );
 
   // 复制截图并关闭选区
@@ -323,13 +372,16 @@ export default function App() {
       });
 
       setCaptureOverlayState({ open: false, intent: 'capture' });
+      if (isOverlayWindow) {
+        void captureBridge.hideCaptureOverlay();
+      }
       showToast(
         copied
           ? `截图已复制到剪贴板 (${rect.width} × ${rect.height})`
           : `截图已归档至历史记录 (${rect.width} × ${rect.height})`
       );
     },
-    [settings.namingTemplate, appendHistory, showToast]
+    [settings.namingTemplate, isOverlayWindow, appendHistory, showToast]
   );
 
   // 保存截图文件
@@ -365,10 +417,13 @@ export default function App() {
           filePath: res.path,
         });
         setCaptureOverlayState({ open: false, intent: 'capture' });
+        if (isOverlayWindow) {
+          void captureBridge.hideCaptureOverlay();
+        }
         showToast(`已保存图片 ${res.path ?? defaultName}`);
       }
     },
-    [settings.namingTemplate, settings.imageFormat, appendHistory, showToast]
+    [settings.namingTemplate, settings.imageFormat, isOverlayWindow, appendHistory, showToast]
   );
 
   // 进入选框录制准备态（支持在悬浮胶囊调整 GIF 帧率/缩放或直接倒计时开录）
@@ -534,8 +589,57 @@ export default function App() {
       }
     }
     setRecordingState(null);
+    if (isOverlayWindow) {
+      void captureBridge.hideCaptureOverlay();
+    }
     showToast('已放弃本次选框录制');
-  }, [recordingState, showToast]);
+  }, [recordingState, isOverlayWindow, showToast]);
+
+  // Tauri 桌面端主窗口监听系统级全局快捷键事件（F3 快速贴图 / Shift+F3 显隐原生贴图）
+  useEffect(() => {
+    if (!isDesktopRuntime || isOverlayWindow) return;
+    let unlisten: (() => void) | null = null;
+
+    void listenTauriEvent<string>('snaplite://shortcut-action', (action) => {
+      if (action === 'toggle-pins') {
+        setPinsHidden((prev) => {
+          const next = !prev;
+          showToast(next ? '已临时隐藏全部屏幕贴图' : '已恢复显示屏幕贴图');
+          return next;
+        });
+      } else if (action === 'quick-pin') {
+        const latestShot = history.find((h) => h.kind !== 'mp4' && h.previewUrl);
+        if (latestShot) {
+          void createPinFromDataUrl(
+            latestShot.previewUrl,
+            {
+              x: 160,
+              y: 120,
+              width: latestShot.width,
+              height: latestShot.height,
+            },
+            false
+          );
+        } else {
+          void captureBridge
+            .captureScreen({ x: 180, y: 140, width: 560, height: 360 })
+            .then((frame) => {
+              void createPinFromDataUrl(
+                frame.dataUrl,
+                { x: 180, y: 140, width: frame.width, height: frame.height },
+                true
+              );
+            });
+        }
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+
+    return () => {
+      unlisten?.();
+    };
+  }, [isDesktopRuntime, isOverlayWindow, history, createPinFromDataUrl, showToast]);
 
   // 全局键盘快捷键监听（模拟桌面端 F1 截图、F2 录制、F3 快速贴图、Shift+F3 显隐贴图）
   useEffect(() => {
@@ -626,8 +730,15 @@ export default function App() {
   const clickThroughPinsCount = pins.filter((p) => p.clickThrough).length;
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      {/* 1. 顶部极简三区导航栏（严格遵循单行 3-Zone Top Bar Contract） */}
+    <div
+      className={`relative h-screen w-screen overflow-hidden ${
+        isOverlayWindow
+          ? 'bg-transparent text-slate-100'
+          : 'bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100'
+      }`}
+    >
+      {/* 1. 顶部极简三区导航栏（仅主控窗与 Web 预览显示，全屏截图覆盖层窗口不渲染） */}
+      {!isOverlayWindow && (
       <header className="relative z-20 flex h-12 items-center justify-between gap-8 border-b border-slate-200/90 bg-white/90 px-6 backdrop-blur-md dark:border-slate-800/90 dark:bg-slate-900/90">
         {/* Zone 1: 单一品牌词标 */}
         <a
@@ -687,17 +798,20 @@ export default function App() {
           </button>
         </div>
       </header>
+      )}
 
-      {/* 2. 交互式桌面预览画布（模拟 Windows 桌面多窗口环境，支撑像素级取色、自动吸附、马赛克与流式录制） */}
-      <main id="workspace" className="relative h-[calc(100vh-3rem)] w-full">
+      {/* 2. 交互式桌面预览画布（覆盖层录制进行中自动隐藏静态快照以露出底层真实桌面） */}
+      <main id="workspace" className={`relative w-full ${isOverlayWindow ? 'h-screen' : 'h-[calc(100vh-3rem)]'}`}>
         <canvas
           ref={desktopCanvasRef}
           data-testid="simulated-desktop-canvas"
-          className="fixed inset-0 z-0 h-screen w-screen"
+          className={`fixed inset-0 z-0 h-screen w-screen ${
+            isOverlayWindow && recordingState ? 'opacity-0 pointer-events-none' : ''
+          }`}
         />
 
-        {/* 右下角常驻极简托盘启动台胶囊（录音/截图过程中自动隐藏，绝不遮挡画面） */}
-        {!captureOverlayState.open && !recordingState && (
+        {/* 右下角常驻极简托盘启动台胶囊（全屏覆盖层窗口或截图/录制过程中自动隐藏） */}
+        {!isOverlayWindow && !captureOverlayState.open && !recordingState && (
           <section
             aria-label="桌面托盘快捷启动台"
             data-testid="tray-launchpad-dock"
@@ -887,7 +1001,12 @@ export default function App() {
           capturableWindows={capturableWindows}
           settings={settings}
           initialIntent={captureOverlayState.intent}
-          onCancel={() => setCaptureOverlayState({ open: false, intent: 'capture' })}
+          onCancel={() => {
+            setCaptureOverlayState({ open: false, intent: 'capture' });
+            if (isOverlayWindow) {
+              void captureBridge.hideCaptureOverlay();
+            }
+          }}
           onCopyAndClose={(url, rect) => void handleCopyAndClose(url, rect)}
           onSaveImage={(url, rect) => void handleSaveCaptureImage(url, rect)}
           onPinSelection={(url, rect) => void createPinFromDataUrl(url, rect, true)}
@@ -948,14 +1067,23 @@ export default function App() {
       {recordingResult && (
         <RecordingResultModal
           result={recordingResult}
-          onClose={() => setRecordingResult(null)}
+          onClose={() => {
+            setRecordingResult(null);
+            if (isOverlayWindow) {
+              void captureBridge.hideCaptureOverlay();
+            }
+          }}
           onCopyPath={(filePath) => {
             void navigator.clipboard?.writeText?.(filePath).catch(() => {});
             showToast(`已复制文件路径：${filePath}`);
           }}
           onOpenFolder={(filePath) => {
-            const folder = filePath.replace(/[\\/][^\\/]+$/, '');
-            showToast(`桌面端将定位资源管理器至：${folder}`);
+            void captureBridge.openInFolder(filePath).then((opened) => {
+              if (!opened) {
+                const folder = filePath.replace(/[\\/][^\\/]+$/, '');
+                showToast(`桌面端将定位资源管理器至：${folder}`);
+              }
+            });
           }}
           onPinResult={(res) => {
             if (res.previewUrl) {
@@ -996,6 +1124,9 @@ export default function App() {
               prev.filter((h) => h.filePath !== res.filePath)
             );
             setRecordingResult(null);
+            if (isOverlayWindow) {
+              void captureBridge.hideCaptureOverlay();
+            }
             showToast('已丢弃该条录制结果');
           }}
         />

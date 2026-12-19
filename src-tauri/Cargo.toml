@@ -1,6 +1,6 @@
 [package]
 name = "snaplite"
-version = "0.1.0"
+version = "0.1.1"
 description = "Ultra-lightweight screenshot, annotation, native bitmap pin, and region MP4/GIF recorder"
 authors = ["SnapLite Contributors"]
 edition = "2021"
@@ -14,22 +14,25 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.0", features = [] }
 
 [dependencies]
-tauri = { version = "2.1", features = ["tray-icon"] }
+tauri = { version = "2.1", features = ["tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2.0"
+tauri-plugin-dialog = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-# 超轻量流式 GIF 编码器（边录边写盘，零 FFmpeg 依赖，绝不在内存中堆积数百帧原始 RGBA 像素）
+# 轻量纯 Rust PNG/GIF/Base64 编解码（不引入重型 image / ffmpeg 依赖，严控安装包 < 2.5 MB）
+png = "0.17"
 gif = "0.13"
+base64 = "0.22"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.58", features = [
+# 锁定 0.52.0 专用于 Windows MediaFoundation H.264 硬件编码 COM 接口
+windows = { version = "=0.52.0", features = [
   "Win32_Foundation",
-  "Win32_Graphics_Gdi",
-  "Win32_Graphics_Dwm",
-  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Com",
   "Win32_Media_MediaFoundation",
 ] }
 
-# 极限体积优化配置：目标 Windows MSI / NSIS 安装包 < 2 ~ 3 MB
+# 极限体积优化配置：目标 Windows NSIS / MSI 安装包 < 2 ~ 3 MB
 [profile.release]
 opt-level = "z"
 lto = true

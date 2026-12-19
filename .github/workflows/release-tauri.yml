@@ -1,0 +1,88 @@
+name: Build & Release SnapLite Desktop (Tauri v2)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (NSIS .exe & .msi)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies & verify icons/tests
+        run: |
+          npm ci
+          node scripts/generate-tauri-icons.mjs
+          npm run lint
+          npm test
+
+      - name: Install Tauri CLI v2
+        run: cargo install tauri-cli --version "^2.0.0" --locked
+
+      - name: Build Tauri Windows installers (.exe & .msi)
+        run: cargo tauri build
+
+      - name: Generate SHA-256 checksums for Release installers
+        shell: pwsh
+        run: |
+          $bundleDir = "src-tauri/target/release/bundle"
+          $artifacts = Get-ChildItem -Path $bundleDir -Recurse -Include *.exe, *.msi
+          New-Item -ItemType Directory -Force -Path dist-installers | Out-Null
+          $hashLines = @()
+          foreach ($file in $artifacts) {
+            Copy-Item $file.FullName -Destination "dist-installers/$($file.Name)" -Force
+            $hash = (Get-FileHash -Algorithm SHA256 $file.FullName).Hash.ToLower()
+            $hashLines += "$hash  $($file.Name)"
+          }
+          $hashLines | Set-Content -Encoding UTF8 dist-installers/SHA256SUMS.txt
+          Get-Content dist-installers/SHA256SUMS.txt
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SnapLite-Windows-x64-Installers
+          path: |
+            dist-installers/*.exe
+            dist-installers/*.msi
+            dist-installers/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: false
+          prerelease: false
+          body: |
+            See `docs/releases/${{ github.ref_name }}.md` for detailed changelog.
+
+            ### SHA-256 Checksums
+            Compatible with SnapLite built-in SHA-256 update verifier (`SHA256SUMS.txt` attached).
+          files: |
+            dist-installers/*.exe
+            dist-installers/*.msi
+            dist-installers/SHA256SUMS.txt

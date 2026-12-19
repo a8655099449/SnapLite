@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 pub mod macos;
+#[cfg(target_os = "windows")]
+pub mod win32_ffi;
+#[cfg(target_os = "windows")]
 pub mod windows;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -103,6 +106,10 @@ pub struct RecordingSummary {
     pub duration_ms: u64,
     pub size_bytes: u64,
     pub format: RecordingMode,
+    pub preview_url: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,7 +136,7 @@ impl std::fmt::Display for PlatformError {
 pub type PlatformResult<T> = Result<T, PlatformError>;
 
 /// 跨平台屏幕捕获、原生轻量位图贴图与无 FFmpeg 选框录制契约：
-/// - Windows 首发：DXGI / Win32 Layered Bitmap Window / MediaFoundation H.264 + `gif` crate 流式写盘
+/// - Windows 首发：GDI/DWM 捕获 + Win32 Layered 位图贴图窗 + MediaFoundation H.264 硬编 + `gif` 流式写盘
 /// - macOS 预留：ScreenCaptureKit + NSWindow/NSImageView + AVAssetWriter (VideoToolbox)
 pub trait PlatformCaptureBackend: Send + Sync {
     fn check_permissions(&self) -> PlatformResult<PermissionState>;
@@ -140,12 +147,14 @@ pub trait PlatformCaptureBackend: Send + Sync {
 
     fn list_capturable_windows(&self) -> PlatformResult<Vec<WindowRectInfo>>;
 
-    /// 创建原生无边框置顶位图贴图窗（严禁多 WebView2 实例，每张贴图内存控制在 2~5 MB）
+    /// 创建原生无边框置顶位图贴图窗（严禁多 WebView2 实例，每张贴图内存仅 2~5 MB）
     fn pin_image(&self, payload: PinImagePayload) -> PlatformResult<PinCreated>;
 
     fn update_pin(&self, pin_id: &str, patch: PinPatch) -> PlatformResult<()>;
 
     fn close_pin(&self, pin_id: &str) -> PlatformResult<()>;
+
+    fn set_all_pins_visible(&self, visible: bool) -> PlatformResult<()>;
 
     fn start_recording(&self, options: StartRecordingOptions) -> PlatformResult<RecordingStarted>;
 
@@ -163,11 +172,7 @@ pub fn create_platform_backend() -> Box<dyn PlatformCaptureBackend> {
     {
         Box::new(windows::WindowsCaptureBackend::new())
     }
-    #[cfg(target_os = "macos")]
-    {
-        Box::new(macos::MacOsCaptureBackend::new())
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(target_os = "windows"))]
     {
         Box::new(macos::MacOsCaptureBackend::new())
     }
