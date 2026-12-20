@@ -794,6 +794,8 @@ export const captureBridge = {
     active: boolean;
     pillRect?: CaptureRect;
     silentHidden?: boolean;
+    recordRect?: CaptureRect;
+    paused?: boolean;
   }): Promise<void> {
     const invoke = getTauriInvoke();
     if (invoke) {
@@ -801,6 +803,8 @@ export const captureBridge = {
         active: params.active,
         pillRect: params.pillRect ?? null,
         silentHidden: Boolean(params.silentHidden),
+        recordRect: params.recordRect ?? null,
+        paused: params.paused ?? null,
       });
     }
   },

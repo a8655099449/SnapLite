@@ -230,6 +230,9 @@ pub trait PlatformCaptureBackend: Send + Sync {
     /// 立即取消置顶并隐藏覆盖层窗口（防止关闭后残留透明置顶层锁死桌面点击）
     fn hide_overlay_window(&self, _raw_hwnd: isize) {}
 
+    /// 更新或隐藏非静默录制时的选区外侧淡淡穿透边框（边框严格位于录制区域之外，绝不被录进视频）
+    fn update_recording_border(&self, _rect: Option<CaptureRect>, _paused: bool) {}
+
     /// 静默启动驻留系统托盘后弹出轻量无焦点抢占的就绪提示卡片（不受系统勿扰模式吞通知影响）
     fn show_tray_startup_notice(&self, _title: &str, _subtitle: &str) {}
 

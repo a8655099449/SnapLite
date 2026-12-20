@@ -35,6 +35,7 @@ import {
   renderAnnotationsToContext,
 } from '../utils/annotationRenderer';
 import { formatColorValue, rgbToHex, type ColorDisplayMode, type RGBColor } from '../utils/color';
+import { getAnnotationToolCursor } from '../utils/cursors';
 import {
   clampRectToViewport,
   computeFloatingToolbarPosition,
@@ -817,6 +818,14 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     { id: 'step', label: '数字序号', icon: <Hash className="h-3.5 w-3.5" /> },
   ];
 
+  const activeToolCursor = useMemo(
+    () =>
+      getAnnotationToolCursor(activeTool, strokeColor, {
+        insideSelection: true,
+      }),
+    [activeTool, strokeColor]
+  );
+
   return (
     <div
       role="dialog"
@@ -925,10 +934,10 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
             top: selection.y,
             width: selection.width,
             height: selection.height,
+            cursor: activeToolCursor,
           }}
-          className={`fixed border border-sky-400 shadow-[0_0_0_1px_rgba(2,132,199,0.4)] ${
-            activeTool === 'select' ? 'cursor-move' : 'cursor-crosshair'
-          }`}
+          data-active-tool={activeTool}
+          className="fixed border border-sky-400 shadow-[0_0_0_1px_rgba(2,132,199,0.4)]"
         >
           {/* 实时尺寸角标 */}
           <div

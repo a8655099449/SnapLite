@@ -410,7 +410,7 @@ export default function App() {
         );
 
         const img = new Image();
-        img.onload = () => {
+        const commitPreparedFrame = () => {
           // 若用户在解码期间已退出截图或切换了新快照，直接丢弃，绝不把透明全屏窗口重新拉起
           if (overlayLoadEpochRef.current !== myEpoch || !overlayActiveRef.current) {
             return;
@@ -432,6 +432,12 @@ export default function App() {
               ctx.scale(curDpr, curDpr);
               ctx.drawImage(img, 0, 0, vw, vh);
               ctx.restore();
+              // 读取 1x1 像素强制完成首帧光栅化提交，避免显形瞬间闪空/闪旧帧
+              try {
+                ctx.getImageData(0, 0, 1, 1);
+              } catch {
+                // ignore
+              }
             }
           }
           setCustomScreenFrame(img);
@@ -453,6 +459,20 @@ export default function App() {
           }, 16);
         };
         img.src = prepared.frame.dataUrl;
+        if (typeof img.decode === 'function') {
+          img
+            .decode()
+            .then(commitPreparedFrame)
+            .catch(() => {
+              if (img.complete) {
+                commitPreparedFrame();
+              } else {
+                img.onload = commitPreparedFrame;
+              }
+            });
+        } else {
+          img.onload = commitPreparedFrame;
+        }
       } finally {
         loading = false;
       }
@@ -535,8 +555,9 @@ export default function App() {
         pinId,
         dataUrl,
         rect: {
-          x: Math.max(16, Math.min(rect.x + 12, window.innerWidth - rect.width - 16)),
-          y: Math.max(56, Math.min(rect.y + 12, window.innerHeight - rect.height - 16)),
+          // 严格贴在截图原始位置，零偏移
+          x: Math.round(rect.x),
+          y: Math.round(rect.y),
           width: rect.width,
           height: rect.height,
         },
@@ -720,6 +741,8 @@ export default function App() {
           active: true,
           pillRect: physicalPillRect,
           silentHidden: stateSnapshot.silentHidden,
+          recordRect: nativeRecordRect,
+          paused: false,
         });
       }
 
@@ -792,11 +815,20 @@ export default function App() {
       isOverlayWindow &&
       (recordingState.phase === 'recording' || recordingState.phase === 'paused')
     ) {
+      const meta = overlayDisplayMetaRef.current;
+      const nativeRecordRect = logicalToPhysicalRect(
+        recordingState.rect,
+        meta.originX,
+        meta.originY,
+        meta.scaleFactor
+      );
       const physicalPillRect = computePhysicalRecordingPillRect(recordingState.rect);
       void captureBridge.setOverlayRecordingPillMode({
         active: true,
         pillRect: physicalPillRect,
         silentHidden: nextSilent,
+        recordRect: nativeRecordRect,
+        paused: recordingState.phase === 'paused',
       });
     }
     const pauseKey = settings.shortcuts.pauseRecording || 'F8';
@@ -1618,6 +1650,7 @@ export default function App() {
                     ...prev,
                     mode,
                     fps: mode === 'gif' ? settings.gifDefaultFps : settings.mp4Fps,
+                    recordAudio: mode === 'mp4' ? settings.recordSystemAudio : false,
                   }
                 : null
             )

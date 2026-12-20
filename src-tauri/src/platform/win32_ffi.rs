@@ -64,6 +64,7 @@ pub const WS_VISIBLE: DWORD = 0x10000000;
 pub const WS_EX_TOPMOST: DWORD = 0x00000008;
 pub const WS_EX_TRANSPARENT: DWORD = 0x00000020;
 pub const WS_EX_TOOLWINDOW: DWORD = 0x00000080;
+pub const WS_EX_APPWINDOW: DWORD = 0x00040000;
 pub const WS_EX_LAYERED: DWORD = 0x00080000;
 pub const WS_EX_NOACTIVATE: DWORD = 0x08000000;
 
@@ -83,6 +84,7 @@ pub const SWP_HIDEWINDOW: UINT = 0x0080;
 pub const SPI_GETWORKAREA: UINT = 0x0030;
 pub const KEYEVENTF_KEYUP: DWORD = 0x0002;
 
+pub const LWA_ALPHA: DWORD = 0x00000002;
 pub const ULW_ALPHA: DWORD = 0x00000002;
 pub const AC_SRC_OVER: BYTE = 0x00;
 pub const AC_SRC_ALPHA: BYTE = 0x01;
@@ -360,6 +362,14 @@ extern "system" {
     pub fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
     pub fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> BOOL;
     pub fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+    pub fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: BOOL) -> BOOL;
+    pub fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
+    pub fn SetLayeredWindowAttributes(
+        hWnd: HWND,
+        crKey: DWORD,
+        bAlpha: BYTE,
+        dwFlags: DWORD,
+    ) -> BOOL;
     pub fn DrawTextW(
         hDC: HDC,
         lpchText: *const u16,
@@ -397,6 +407,13 @@ extern "system" {
     ) -> BOOL;
 
     pub fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: UINT, wMsgFilterMax: UINT) -> BOOL;
+    pub fn PeekMessageW(
+        lpMsg: *mut MSG,
+        hWnd: HWND,
+        wMsgFilterMin: UINT,
+        wMsgFilterMax: UINT,
+        wRemoveMsg: UINT,
+    ) -> BOOL;
     pub fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
     pub fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
     pub fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;

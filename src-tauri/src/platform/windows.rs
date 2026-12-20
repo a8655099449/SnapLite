@@ -2835,6 +2835,10 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
         hide_win32_overlay(raw_hwnd);
     }
 
+    fn update_recording_border(&self, rect: Option<CaptureRect>, paused: bool) {
+        update_win32_recording_border(rect, paused);
+    }
+
     fn show_tray_startup_notice(&self, title: &str, subtitle: &str) {
         spawn_win32_tray_startup_toast(title, subtitle);
     }
@@ -3109,13 +3113,20 @@ fn disable_win32_dwm_transitions(raw_hwnd: isize) {
         return;
     }
     unsafe {
+        let hwnd = raw_hwnd as HWND;
         let disable: BOOL = 1;
         let _ = DwmSetWindowAttribute(
-            raw_hwnd as HWND,
+            hwnd,
             DWMWA_TRANSITIONS_FORCEDISABLED,
             (&disable as *const BOOL) as *const c_void,
             std::mem::size_of::<BOOL>() as DWORD,
         );
+        // 强制设为 WS_EX_TOOLWINDOW 并移除 WS_EX_APPWINDOW，避免无边框全屏尺寸覆盖层触发 Windows Shell 独占全屏切换闪烁
+        let ex_style = get_window_ex_style(hwnd);
+        let desired = (ex_style | (WS_EX_TOOLWINDOW as isize)) & !(WS_EX_APPWINDOW as isize);
+        if desired != ex_style {
+            set_window_ex_style(hwnd, desired);
+        }
     }
 }
 
@@ -3127,8 +3138,9 @@ fn force_activate_win32_overlay(raw_hwnd: isize, rect: CaptureRect) {
     unsafe {
         let hwnd = raw_hwnd as HWND;
         if IsIconic(hwnd) != 0 {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
+        // 单次原子 SetWindowPos 置顶显示（先不抢占焦点），避免多步 z-order 切换导致当前窗口像最小化一样闪动
         if rect.width > 0 && rect.height > 0 {
             let _ = SetWindowPos(
                 hwnd,
@@ -3137,14 +3149,21 @@ fn force_activate_win32_overlay(raw_hwnd: isize, rect: CaptureRect) {
                 rect.y,
                 rect.width as i32,
                 rect.height as i32,
-                SWP_SHOWWINDOW,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
             );
         } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
 
         let fg_hwnd = GetForegroundWindow();
         if fg_hwnd == hwnd {
+            let _ = SetFocus(hwnd);
+            return;
+        }
+
+        // 优先温和获取前台焦点；仅在确实被前台锁拦截时才退回 AttachThreadInput + 0xE8 解锁
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
             let _ = SetFocus(hwnd);
             return;
         }
@@ -3171,7 +3190,6 @@ fn force_activate_win32_overlay(raw_hwnd: isize, rect: CaptureRect) {
             let _ = AttachThreadInput(fg_tid, cur_tid, 0);
         }
 
-        // 若仍受 Windows 前台锁限制，合成未分配虚拟键 0xE8 解锁后台进程置顶聚焦（不触发 Alt 菜单栏闪烁）
         if GetForegroundWindow() != hwnd {
             keybd_event(0xE8, 0, 0, 0);
             keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
@@ -3223,6 +3241,172 @@ fn hide_win32_overlay(raw_hwnd: isize) {
         );
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+}
+
+// ============================================================================
+// 9. 非静默录制专用：4 条 2px 鼠标穿透置顶外边框（严格位于录屏区域外侧）
+// ============================================================================
+
+const RECORDING_BORDER_COLOR_ACTIVE: DWORD = 0x005E_3FF4; // #F43F5E (BGR)
+const RECORDING_BORDER_COLOR_PAUSED: DWORD = 0x000B_9EF5; // #F59E0B (BGR)
+const RECORDING_BORDER_ALPHA: BYTE = 168; // 淡淡的半透明提示框 (~66%)
+const RECORDING_BORDER_THICKNESS: i32 = 2;
+
+enum RecordingBorderCmd {
+    Show { rect: CaptureRect, paused: bool },
+    Hide,
+}
+
+static RECORDING_BORDER_TX: OnceLock<mpsc::Sender<RecordingBorderCmd>> = OnceLock::new();
+static RECORDING_BORDER_PAUSED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn recording_border_wnd_proc(
+    hwnd: HWND,
+    msg: UINT,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if hdc != 0 {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let color = if RECORDING_BORDER_PAUSED.load(Ordering::Relaxed) {
+                    RECORDING_BORDER_COLOR_PAUSED
+                } else {
+                    RECORDING_BORDER_COLOR_ACTIVE
+                };
+                let brush = CreateSolidBrush(color);
+                if brush != 0 {
+                    let _ = FillRect(hdc, &rc, brush);
+                    let _ = DeleteObject(brush);
+                }
+                let _ = EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn ensure_recording_border_sender() -> &'static mpsc::Sender<RecordingBorderCmd> {
+    RECORDING_BORDER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<RecordingBorderCmd>();
+        let _ = thread::Builder::new()
+            .name("snaplite-recording-border".into())
+            .spawn(move || unsafe {
+                let hinstance = GetModuleHandleW(std::ptr::null());
+                let class_name = to_wide_null("SnapLiteRecordingBorderClass");
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as UINT,
+                    style: 0,
+                    lpfnWndProc: Some(recording_border_wnd_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinstance,
+                    hIcon: 0,
+                    hCursor: 0,
+                    hbrBackground: 0,
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                    hIconSm: 0,
+                };
+                let _ = RegisterClassExW(&wc);
+
+                let empty_title = to_wide_null("SnapLite Recording Border");
+                let mut edges: [HWND; 4] = [0; 4];
+                for slot in edges.iter_mut() {
+                    let hwnd = CreateWindowExW(
+                        WS_EX_LAYERED
+                            | WS_EX_TRANSPARENT
+                            | WS_EX_TOOLWINDOW
+                            | WS_EX_NOACTIVATE
+                            | WS_EX_TOPMOST,
+                        class_name.as_ptr(),
+                        empty_title.as_ptr(),
+                        WS_POPUP,
+                        0,
+                        0,
+                        1,
+                        1,
+                        0,
+                        0,
+                        hinstance,
+                        std::ptr::null(),
+                    );
+                    if hwnd != 0 {
+                        let _ = SetLayeredWindowAttributes(
+                            hwnd,
+                            0,
+                            RECORDING_BORDER_ALPHA,
+                            LWA_ALPHA,
+                        );
+                    }
+                    *slot = hwnd;
+                }
+
+                loop {
+                    // 非阻塞泵出窗口消息，同时响应边框位置/显隐命令
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, 0, 0, 0, 1) != 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(RecordingBorderCmd::Show { rect, paused }) => {
+                            RECORDING_BORDER_PAUSED.store(paused, Ordering::Relaxed);
+                            let t = RECORDING_BORDER_THICKNESS;
+                            let w = rect.width.max(1) as i32;
+                            let h = rect.height.max(1) as i32;
+                            let x = rect.x;
+                            let y = rect.y;
+                            // 4 条边框严格贴合在录制矩形外侧 [x-t, y-t, x+w+t, y+h+t]，绝不进入录屏画面
+                            let geom: [(i32, i32, i32, i32); 4] = [
+                                (x - t, y - t, w + t * 2, t), // Top
+                                (x - t, y + h, w + t * 2, t), // Bottom
+                                (x - t, y, t, h),             // Left
+                                (x + w, y, t, h),             // Right
+                            ];
+                            for (hwnd, (bx, by, bw, bh)) in edges.iter().zip(geom.iter()) {
+                                if *hwnd != 0 {
+                                    let _ = SetWindowPos(
+                                        *hwnd,
+                                        HWND_TOPMOST,
+                                        *bx,
+                                        *by,
+                                        *bw,
+                                        *bh,
+                                        SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                                    );
+                                    let _ = InvalidateRect(*hwnd, std::ptr::null(), 1);
+                                }
+                            }
+                        }
+                        Ok(RecordingBorderCmd::Hide) => {
+                            for hwnd in edges.iter() {
+                                if *hwnd != 0 {
+                                    let _ = ShowWindow(*hwnd, SW_HIDE);
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+        tx
+    })
+}
+
+fn update_win32_recording_border(rect: Option<CaptureRect>, paused: bool) {
+    let tx = ensure_recording_border_sender();
+    let _ = match rect {
+        Some(r) => tx.send(RecordingBorderCmd::Show { rect: r, paused }),
+        None => tx.send(RecordingBorderCmd::Hide),
+    };
 }
 
 struct TrayToastWindowMeta {

@@ -81,6 +81,7 @@ pub struct AppNativeState {
     pub shortcut_status: Mutex<ShortcutRegistrationStatus>,
     pub prepared_overlay: Mutex<Option<PreparedOverlayPayload>>,
     pub last_overlay_full_bounds: Mutex<Option<CaptureRect>>,
+    pub active_recording_border_rect: Mutex<Option<CaptureRect>>,
     pub autostart_menu_item: Mutex<Option<CheckMenuItem<Wry>>>,
     pub tray_capture_item: Mutex<Option<MenuItem<Wry>>>,
     pub tray_record_item: Mutex<Option<MenuItem<Wry>>>,
@@ -538,10 +539,11 @@ fn present_overlay_on_main_thread(app: &AppHandle, expected_seq: Option<u64>) {
 
     if let Some(overlay) = app.get_webview_window("capture-overlay") {
         let _ = overlay.set_ignore_cursor_events(false);
-        let _ = overlay.set_always_on_top(true);
 
         #[cfg(target_os = "windows")]
         if let Ok(raw) = overlay.hwnd() {
+            // Windows 端由单次原子 SetWindowPos(HWND_TOPMOST, SWP_SHOWWINDOW | SWP_NOACTIVATE) + 温和聚焦完成，
+            // 不再额外调用 set_always_on_top/set_focus，避免多步 z-order 切换导致当前窗口闪烁
             ui_state
                 .backend
                 .activate_overlay_window(raw.0 as isize, bounds);
@@ -549,6 +551,7 @@ fn present_overlay_on_main_thread(app: &AppHandle, expected_seq: Option<u64>) {
 
         #[cfg(not(target_os = "windows"))]
         {
+            let _ = overlay.set_always_on_top(true);
             if bounds.width > 0 && bounds.height > 0 {
                 let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(
                     bounds.x, bounds.y,
@@ -559,9 +562,8 @@ fn present_overlay_on_main_thread(app: &AppHandle, expected_seq: Option<u64>) {
                 )));
             }
             let _ = overlay.show();
+            let _ = overlay.set_focus();
         }
-
-        let _ = overlay.set_focus();
     }
 }
 
@@ -861,6 +863,11 @@ fn pause_recording(
         .backend
         .pause_recording(&session_id)
         .map_err(|e| e.to_string())?;
+    if let Ok(guard) = state.active_recording_border_rect.lock() {
+        if let Some(rect) = *guard {
+            state.backend.update_recording_border(Some(rect), true);
+        }
+    }
     update_tray_recording_state(&app, TrayRecordingState::Paused);
     Ok(())
 }
@@ -875,6 +882,11 @@ fn resume_recording(
         .backend
         .resume_recording(&session_id)
         .map_err(|e| e.to_string())?;
+    if let Ok(guard) = state.active_recording_border_rect.lock() {
+        if let Some(rect) = *guard {
+            state.backend.update_recording_border(Some(rect), false);
+        }
+    }
     update_tray_recording_state(&app, TrayRecordingState::Recording);
     Ok(())
 }
@@ -889,6 +901,10 @@ fn stop_recording(
         .backend
         .stop_recording(&session_id)
         .map_err(|e| e.to_string());
+    if let Ok(mut guard) = state.active_recording_border_rect.lock() {
+        *guard = None;
+    }
+    state.backend.update_recording_border(None, false);
     update_tray_recording_state(&app, TrayRecordingState::Idle);
     result
 }
@@ -1261,6 +1277,8 @@ fn set_overlay_recording_pill_mode(
     active: bool,
     pill_rect: Option<CaptureRect>,
     silent_hidden: bool,
+    record_rect: Option<CaptureRect>,
+    paused: Option<bool>,
 ) -> Result<(), String> {
     let app_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -1275,8 +1293,20 @@ fn set_overlay_recording_pill_mode(
         if active {
             let _ = invalidate_overlay_session(&ui_state);
             if silent_hidden {
+                if let Ok(mut guard) = ui_state.active_recording_border_rect.lock() {
+                    *guard = None;
+                }
+                ui_state.backend.update_recording_border(None, false);
                 force_hide_overlay_window(&app_ui);
             } else if let Some(r) = pill_rect {
+                if let Some(rr) = record_rect {
+                    if let Ok(mut guard) = ui_state.active_recording_border_rect.lock() {
+                        *guard = Some(rr);
+                    }
+                    ui_state
+                        .backend
+                        .update_recording_border(Some(rr), paused.unwrap_or(false));
+                }
                 let _ = overlay.set_ignore_cursor_events(false);
                 let target_w = r.width.max(120);
                 let target_h = r.height.max(32);
@@ -1365,6 +1395,10 @@ fn set_overlay_result_toast_mode(
         }
         if active {
             let _ = invalidate_overlay_session(&ui_state);
+            if let Ok(mut guard) = ui_state.active_recording_border_rect.lock() {
+                *guard = None;
+            }
+            ui_state.backend.update_recording_border(None, false);
             let _ = overlay.set_ignore_cursor_events(false);
             let logical_w = width.unwrap_or(324).max(240);
             let logical_h = height.unwrap_or(104).max(80);
@@ -1642,6 +1676,7 @@ pub fn run() {
         }),
         prepared_overlay: Mutex::new(None),
         last_overlay_full_bounds: Mutex::new(None),
+        active_recording_border_rect: Mutex::new(None),
         autostart_menu_item: Mutex::new(None),
         tray_capture_item: Mutex::new(None),
         tray_record_item: Mutex::new(None),

@@ -4,9 +4,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
+  DEFAULT_AUDIO_MIGRATION_KEY,
   DEFAULT_SETTINGS,
+  SETTINGS_STORAGE_KEY,
   clearPersistedHistory,
   loadPersistedHistory,
+  loadPersistedSettings,
   mergeHistoryEntries,
   removePersistedHistoryEntry,
   upsertPersistedHistoryEntry,
@@ -23,6 +26,7 @@ import {
   getTextAnnotationFontSize,
 } from './annotationRenderer';
 import { formatColorValue, hexToRgb, isLightColor, rgbToHex } from './color';
+import { getAnnotationToolCursor } from './cursors';
 import {
   clampRectToViewport,
   computeFloatingToolbarPosition,
@@ -797,3 +801,51 @@ test('first-F1 flash fix, F1/F8 shortcut defaults, dynamic tray menu, NSIS hooks
   assert.ok(winRs.includes('spawn_win32_native_notice_toast') && winRs.includes('open_path_in_explorer'));
   assert.ok(libRs.includes('notify_recording_status') && libRs.includes('position_overlay_no_activate'));
 });
+
+test('tool-specific cursors, default-audio migration, exact pin position, non-silent recording border, and F1 toolwindow flash fix hold', () => {
+  // 1. 每种标注工具拥有独特的高对比度自定义 SVG 光标，并过滤非法颜色
+  assert.equal(getAnnotationToolCursor('select', '#EF4444', { insideSelection: true }), 'move');
+  assert.equal(getAnnotationToolCursor('select', '#EF4444', { insideSelection: false }), 'crosshair');
+
+  const toolCursors = (['text', 'rect', 'ellipse', 'arrow', 'pen', 'highlighter', 'mosaic', 'step'] as const).map(
+    (tool) => getAnnotationToolCursor(tool, '#0EA5E9')
+  );
+  for (const cursor of toolCursors) {
+    assert.ok(cursor.startsWith('url("data:image/svg+xml,'), `expected SVG cursor, got: ${cursor}`);
+  }
+  assert.equal(new Set(toolCursors).size, toolCursors.length, 'each annotation tool must have a distinct cursor');
+
+  const sanitized = getAnnotationToolCursor('arrow', 'javascript:alert(1)');
+  assert.ok(sanitized.includes('%23EF4444'), 'unsafe color should fall back to #EF4444');
+  assert.ok(!sanitized.toLowerCase().includes('javascript'));
+
+  // 2. 一次性默认声音迁移：旧版保存过 recordSystemAudio=false 的用户升级后自动默认开启一次，之后手动关闭仍被尊重
+  const memStorage = new SafeStorage();
+  memStorage.setJSON(SETTINGS_STORAGE_KEY, { recordSystemAudio: false });
+  const migrated = loadPersistedSettings(memStorage);
+  assert.equal(migrated.recordSystemAudio, true);
+  assert.equal(memStorage.getItem(DEFAULT_AUDIO_MIGRATION_KEY), '1');
+
+  // 用户在迁移后再手动关闭录制声音，下次读取必须保持 false
+  memStorage.setJSON(SETTINGS_STORAGE_KEY, { recordSystemAudio: false });
+  const optedOut = loadPersistedSettings(memStorage);
+  assert.equal(optedOut.recordSystemAudio, false);
+
+  // 3. 贴图严格贴在截图原始坐标（无 +12 偏移与 16/56 强推）
+  const root = process.cwd();
+  const appTsx = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  const libRs = fs.readFileSync(path.join(root, 'src-tauri/src/lib.rs'), 'utf8');
+  const winRs = fs.readFileSync(path.join(root, 'src-tauri/src/platform/windows.rs'), 'utf8');
+  const ffiRs = fs.readFileSync(path.join(root, 'src-tauri/src/platform/win32_ffi.rs'), 'utf8');
+
+  assert.ok(!appTsx.includes('rect.x + 12') && !appTsx.includes('rect.y + 12'));
+  assert.ok(appTsx.includes('img.decode') || appTsx.includes('.decode()'));
+  assert.ok(appTsx.includes("recordAudio: mode === 'mp4' ? settings.recordSystemAudio : false"));
+
+  // 4. 非静默录制原生 4 边穿透边框与 F1 强制 WS_EX_TOOLWINDOW 防闪烁
+  assert.ok(winRs.includes('WS_EX_TOOLWINDOW') && winRs.includes('WS_EX_APPWINDOW'));
+  assert.ok(winRs.includes('update_win32_recording_border') && winRs.includes('RECORDING_BORDER_ALPHA'));
+  assert.ok(ffiRs.includes('GetClientRect') && ffiRs.includes('PeekMessageW') && ffiRs.includes('SetLayeredWindowAttributes'));
+  assert.ok(libRs.includes('active_recording_border_rect') && libRs.includes('update_recording_border'));
+});
+

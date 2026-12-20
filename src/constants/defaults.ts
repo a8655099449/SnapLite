@@ -52,15 +52,30 @@ export const DEFAULT_SETTINGS: AppSettings = {
   githubRepo: DEFAULT_GITHUB_REPO,
 };
 
-export function loadPersistedSettings(): AppSettings {
-  const saved = safeStorage.getJSON<Partial<AppSettings>>(SETTINGS_STORAGE_KEY, {});
+export const DEFAULT_AUDIO_MIGRATION_KEY = 'snaplite.migration.default_audio_v1';
+
+export function loadPersistedSettings(storage = safeStorage): AppSettings {
+  const saved = storage.getJSON<Partial<AppSettings>>(SETTINGS_STORAGE_KEY, {});
   const savedShortcuts = (saved.shortcuts ?? {}) as Partial<AppSettings['shortcuts']>;
+
+  // 一次性迁移：早期版本默认关闭了录制声音，升级后默认强制打开一次；之后若用户手动取消则永久尊重用户选择
+  const migratedAudio = storage.getItem(DEFAULT_AUDIO_MIGRATION_KEY) === '1';
+  let recordSystemAudio =
+    saved.recordSystemAudio === undefined ? true : saved.recordSystemAudio;
+  if (!migratedAudio) {
+    recordSystemAudio = true;
+    storage.setItem(DEFAULT_AUDIO_MIGRATION_KEY, '1');
+    storage.setJSON(SETTINGS_STORAGE_KEY, {
+      ...saved,
+      recordSystemAudio: true,
+    });
+  }
+
   return {
     ...DEFAULT_SETTINGS,
     ...saved,
     videoSaveDir: saved.videoSaveDir ?? DEFAULT_SETTINGS.videoSaveDir,
-    recordSystemAudio:
-      saved.recordSystemAudio === undefined ? true : saved.recordSystemAudio,
+    recordSystemAudio,
     launchAtLogin:
       saved.launchAtLogin === undefined ? true : saved.launchAtLogin,
     shortcuts: {
