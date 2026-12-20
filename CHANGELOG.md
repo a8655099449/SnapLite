@@ -1,5 +1,16 @@
 # SnapLite Changelog
 
+## v0.1.7 (2026-12-20)
+
+> 预建日期：2026-12-20 · 下一版本迭代记录
+
+### 本次更新内容
+
+- 修复 `src/utils/core.test.ts` 双 `requestAnimationFrame` 断言在 Windows CRLF 换行下失败的问题，确保 CI 测试全绿。
+- 合并并恢复 `releases.kkjss.top` 自建镜像更新源（CSP、优先拉取 `latest.json` 与 Actions 自动同步保留最近 5 版），同时完整保留 `F1`/`F8` 快捷键、动态托盘图标、NSIS 安装钩子与录制通知功能。
+
+---
+
 ## v0.1.6 (2026-12-20)
 
 > 预建日期：2026-12-20 · 下一版本迭代记录
