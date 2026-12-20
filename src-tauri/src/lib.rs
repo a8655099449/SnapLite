@@ -60,6 +60,8 @@ pub struct PreparedOverlayPayload {
     pub frame: CaptureFrame,
     pub windows: Vec<WindowRectInfo>,
     pub intent: String,
+    #[serde(default)]
+    pub seq: u64,
 }
 
 pub struct AppNativeState {
@@ -70,6 +72,7 @@ pub struct AppNativeState {
     pub recording_active: AtomicBool,
     pub recording_paused: AtomicBool,
     pub overlay_capturing: AtomicBool,
+    pub overlay_session_active: AtomicBool,
     pub ignore_shortcuts_until_ms: AtomicU64,
     pub overlay_present_seq: AtomicU64,
     pub last_shortcut_dispatch: Mutex<(Option<NativeShortcutAction>, u64)>,
@@ -480,8 +483,47 @@ fn emit_toggle_pause_recording(app: &AppHandle) {
     });
 }
 
-fn present_overlay_on_main_thread(app: &AppHandle) {
+fn invalidate_overlay_session(state: &AppNativeState) -> u64 {
+    state
+        .overlay_session_active
+        .store(false, Ordering::Release);
+    let seq = state.overlay_present_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Ok(mut guard) = state.prepared_overlay.lock() {
+        *guard = None;
+    }
+    seq
+}
+
+fn force_hide_overlay_window(app: &AppHandle) {
     let ui_state = app.state::<AppNativeState>();
+    if let Some(overlay) = app.get_webview_window("capture-overlay") {
+        // 先设鼠标穿透再取消置顶并隐藏，确保即便系统短时保留 HWND 也绝不吞噬桌面点击
+        let _ = overlay.set_ignore_cursor_events(true);
+        let _ = overlay.set_always_on_top(false);
+        #[cfg(target_os = "windows")]
+        if let Ok(raw) = overlay.hwnd() {
+            ui_state.backend.prepare_overlay_window(raw.0 as isize);
+            ui_state.backend.hide_overlay_window(raw.0 as isize);
+        }
+        let _ = overlay.hide();
+    }
+}
+
+fn present_overlay_on_main_thread(app: &AppHandle, expected_seq: Option<u64>) {
+    let ui_state = app.state::<AppNativeState>();
+    // 严格校验当前会话是否仍活跃且代际号一致，防止关闭后迟到的 rAF/兜底定时器把透明全屏置顶层重新拉起锁死桌面
+    if !ui_state.overlay_session_active.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(seq) = expected_seq {
+        if ui_state.overlay_present_seq.load(Ordering::Acquire) != seq {
+            return;
+        }
+    }
+    if ui_state.recording_active.load(Ordering::Acquire) {
+        return;
+    }
+
     let bounds = ui_state
         .last_overlay_full_bounds
         .lock()
@@ -599,6 +641,12 @@ pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
         return;
     }
 
+    let seq = state.overlay_present_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    state.overlay_session_active.store(true, Ordering::Release);
+    if let Ok(mut guard) = state.prepared_overlay.lock() {
+        *guard = None;
+    }
+
     let was_visible = app
         .get_webview_window("capture-overlay")
         .and_then(|w| w.is_visible().ok())
@@ -607,9 +655,7 @@ pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
     if was_visible {
         let app_hide = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if let Some(overlay) = app_hide.get_webview_window("capture-overlay") {
-                let _ = overlay.hide();
-            }
+            force_hide_overlay_window(&app_hide);
         });
     }
 
@@ -633,45 +679,57 @@ pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
                 .list_capturable_windows()
                 .unwrap_or_default();
 
-            let mut target_bounds: Option<CaptureRect> = None;
-            if let Ok(frame) = frame_res {
-                let rect = CaptureRect {
-                    x: frame.origin_x,
-                    y: frame.origin_y,
-                    width: frame.width,
-                    height: frame.height,
-                };
-                target_bounds = Some(rect);
-                if let Ok(mut bounds_guard) = worker_state.last_overlay_full_bounds.lock() {
-                    *bounds_guard = Some(rect);
-                };
-                if let Ok(mut guard) = worker_state.prepared_overlay.lock() {
-                    *guard = Some(PreparedOverlayPayload {
-                        frame,
-                        windows,
-                        intent: intent_owned.clone(),
-                    });
-                };
+            if !worker_state.overlay_session_active.load(Ordering::Acquire)
+                || worker_state.overlay_present_seq.load(Ordering::Acquire) != seq
+                || worker_state.recording_active.load(Ordering::Acquire)
+            {
+                return;
             }
 
-            let seq = worker_state
-                .overlay_present_seq
-                .fetch_add(1, Ordering::AcqRel)
-                + 1;
+            let target_bounds = match frame_res {
+                Ok(frame) => {
+                    let rect = CaptureRect {
+                        x: frame.origin_x,
+                        y: frame.origin_y,
+                        width: frame.width,
+                        height: frame.height,
+                    };
+                    if let Ok(mut bounds_guard) = worker_state.last_overlay_full_bounds.lock() {
+                        *bounds_guard = Some(rect);
+                    };
+                    if let Ok(mut guard) = worker_state.prepared_overlay.lock() {
+                        *guard = Some(PreparedOverlayPayload {
+                            frame,
+                            windows,
+                            intent: intent_owned.clone(),
+                            seq,
+                        });
+                    };
+                    Some(rect)
+                }
+                Err(_) => {
+                    invalidate_overlay_session(&worker_state);
+                    return;
+                }
+            };
 
-            // 第一阶段：在隐藏状态下预先对齐物理尺寸并通知前端把新截图画上 Canvas（避免显示上一帧残影或窗口跳变）
+            // 第一阶段：保持隐藏且鼠标穿透，仅对齐物理尺寸并通知前端绘制新截图（避免提前置顶挡住桌面或闪上一帧残影）
             let app_ui = app_worker.clone();
             let intent_for_js = intent_owned.clone();
             let _ = app_worker.run_on_main_thread(move || {
                 let ui_state = app_ui.state::<AppNativeState>();
+                if !ui_state.overlay_session_active.load(Ordering::Acquire)
+                    || ui_state.overlay_present_seq.load(Ordering::Acquire) != seq
+                    || ui_state.recording_active.load(Ordering::Acquire)
+                {
+                    return;
+                }
                 if let Some(overlay) = app_ui.get_webview_window("capture-overlay") {
                     #[cfg(target_os = "windows")]
                     if let Ok(raw) = overlay.hwnd() {
                         ui_state.backend.prepare_overlay_window(raw.0 as isize);
                     }
 
-                    let _ = overlay.set_ignore_cursor_events(false);
-                    let _ = overlay.set_always_on_top(true);
                     if let Some(b) = target_bounds {
                         let _ = overlay
                             .set_position(Position::Physical(PhysicalPosition::new(b.x, b.y)));
@@ -691,14 +749,17 @@ pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
                 let _ = app_ui.emit("snaplite://overlay-activate", intent_for_js);
             });
 
-            // 600ms 兜底保护：等待首帧截图完成解码并绘制上 Canvas（双 rAF）后再显示，彻底消除首次按 F1 闪黑/闪底色
+            // 220ms 兜底保护：正常由前端画布完成首帧后携带 seq 主动显形；若会话已关闭或代际已变更则立即退出
             let app_fallback = app_worker.clone();
             let _ = thread::Builder::new()
                 .name("snaplite-overlay-present-fallback".into())
                 .spawn(move || {
-                    thread::sleep(Duration::from_millis(600));
+                    thread::sleep(Duration::from_millis(220));
                     let st = app_fallback.state::<AppNativeState>();
-                    if st.overlay_present_seq.load(Ordering::Acquire) != seq {
+                    if !st.overlay_session_active.load(Ordering::Acquire)
+                        || st.overlay_present_seq.load(Ordering::Acquire) != seq
+                        || st.recording_active.load(Ordering::Acquire)
+                    {
                         return;
                     }
                     let already_visible = app_fallback
@@ -708,13 +769,14 @@ pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
                     if !already_visible {
                         let app_show = app_fallback.clone();
                         let _ = app_fallback.run_on_main_thread(move || {
-                            present_overlay_on_main_thread(&app_show);
+                            present_overlay_on_main_thread(&app_show, Some(seq));
                         });
                     }
                 });
         });
 
     if spawn_res.is_err() {
+        invalidate_overlay_session(&state);
         state.overlay_capturing.store(false, Ordering::Release);
     }
 }
@@ -1132,27 +1194,28 @@ fn consume_prepared_overlay(
 }
 
 #[tauri::command]
-fn present_prepared_overlay(app: AppHandle) -> Result<(), String> {
+fn present_prepared_overlay(app: AppHandle, seq: Option<u64>) -> Result<(), String> {
     let app_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
-        present_overlay_on_main_thread(&app_ui);
+        present_overlay_on_main_thread(&app_ui, seq);
     });
     Ok(())
 }
 
 #[tauri::command]
 async fn hide_capture_overlay(app: AppHandle) -> Result<(), String> {
+    let hide_seq = {
+        let state = app.state::<AppNativeState>();
+        invalidate_overlay_session(&state)
+    };
     let (tx, rx) = mpsc::sync_channel::<()>(1);
     let app_ui = app.clone();
     app.run_on_main_thread(move || {
         let ui_state = app_ui.state::<AppNativeState>();
-        if let Some(overlay) = app_ui.get_webview_window("capture-overlay") {
-            #[cfg(target_os = "windows")]
-            if let Ok(raw) = overlay.hwnd() {
-                ui_state.backend.prepare_overlay_window(raw.0 as isize);
-            }
-            let _ = overlay.set_ignore_cursor_events(false);
-            let _ = overlay.hide();
+        if ui_state.overlay_present_seq.load(Ordering::Acquire) == hide_seq
+            && !ui_state.overlay_session_active.load(Ordering::Acquire)
+        {
+            force_hide_overlay_window(&app_ui);
         }
         let _ = tx.send(());
     })
@@ -1209,12 +1272,12 @@ fn set_overlay_recording_pill_mode(
         if let Ok(raw) = overlay.hwnd() {
             ui_state.backend.prepare_overlay_window(raw.0 as isize);
         }
-        let _ = overlay.set_ignore_cursor_events(false);
-
         if active {
+            let _ = invalidate_overlay_session(&ui_state);
             if silent_hidden {
-                let _ = overlay.hide();
+                force_hide_overlay_window(&app_ui);
             } else if let Some(r) = pill_rect {
+                let _ = overlay.set_ignore_cursor_events(false);
                 let target_w = r.width.max(120);
                 let target_h = r.height.max(32);
                 #[cfg(target_os = "windows")]
@@ -1300,9 +1363,9 @@ fn set_overlay_result_toast_mode(
         if let Ok(raw) = overlay.hwnd() {
             ui_state.backend.prepare_overlay_window(raw.0 as isize);
         }
-        let _ = overlay.set_ignore_cursor_events(false);
-
         if active {
+            let _ = invalidate_overlay_session(&ui_state);
+            let _ = overlay.set_ignore_cursor_events(false);
             let logical_w = width.unwrap_or(324).max(240);
             let logical_h = height.unwrap_or(104).max(80);
             if let Ok(Some(monitor)) = overlay.primary_monitor() {
@@ -1339,7 +1402,8 @@ fn set_overlay_result_toast_mode(
                 let _ = overlay.show();
             }
         } else {
-            let _ = overlay.hide();
+            let _ = invalidate_overlay_session(&ui_state);
+            force_hide_overlay_window(&app_ui);
         }
     });
     Ok(())
@@ -1566,6 +1630,7 @@ pub fn run() {
         recording_active: AtomicBool::new(false),
         recording_paused: AtomicBool::new(false),
         overlay_capturing: AtomicBool::new(false),
+        overlay_session_active: AtomicBool::new(false),
         ignore_shortcuts_until_ms: AtomicU64::new(0),
         overlay_present_seq: AtomicU64::new(0),
         last_shortcut_dispatch: Mutex::new((None, 0)),
@@ -1623,9 +1688,12 @@ pub fn run() {
 
             // 预调整隐藏的 capture-overlay 为主显示器物理尺寸，并预先关闭 DWM 过渡动画以消除首次弹出抖动
             if let Some(overlay) = app.get_webview_window("capture-overlay") {
+                let _ = overlay.set_ignore_cursor_events(true);
+                let _ = overlay.set_always_on_top(false);
                 #[cfg(target_os = "windows")]
                 if let Ok(raw) = overlay.hwnd() {
                     state.backend.prepare_overlay_window(raw.0 as isize);
+                    state.backend.hide_overlay_window(raw.0 as isize);
                 }
                 if let Ok(Some(monitor)) = overlay.primary_monitor() {
                     let pos = monitor.position();
@@ -1681,9 +1749,11 @@ pub fn run() {
                 }
             } else if window.label() == "capture-overlay" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
-                    // 暖覆盖层永远只隐藏不销毁，确保下次快捷键或单击托盘 < 50ms 瞬时唤醒
+                    // 暖覆盖层永远只隐藏不销毁，同时失效当前会话并开启鼠标穿透确保绝不遮挡桌面
                     api.prevent_close();
-                    let _ = window.hide();
+                    let state = window.state::<AppNativeState>();
+                    let _ = invalidate_overlay_session(&state);
+                    force_hide_overlay_window(window.app_handle());
                 }
             }
         })

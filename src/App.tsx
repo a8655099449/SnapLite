@@ -127,6 +127,9 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const desktopCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const seqCounterRef = useRef<number>(1);
+  const overlayLoadEpochRef = useRef<number>(0);
+  const overlayActiveRef = useRef<boolean>(false);
+  const overlayPresentTimerRef = useRef<number | null>(null);
   const overlayDisplayMetaRef = useRef<{
     originX: number;
     originY: number;
@@ -136,6 +139,15 @@ export default function App() {
     originY: 0,
     scaleFactor: 1,
   });
+
+  const cancelPendingOverlayPresent = useCallback(() => {
+    overlayLoadEpochRef.current += 1;
+    overlayActiveRef.current = false;
+    if (overlayPresentTimerRef.current !== null) {
+      window.clearTimeout(overlayPresentTimerRef.current);
+      overlayPresentTimerRef.current = null;
+    }
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -363,6 +375,12 @@ export default function App() {
         const prepared = await captureBridge.consumePreparedOverlay();
         if (!prepared) return;
 
+        // 为本次快照分配独立代际，立即作废任何上一次未完成的解码/显形回调
+        cancelPendingOverlayPresent();
+        const myEpoch = overlayLoadEpochRef.current;
+        overlayActiveRef.current = true;
+        const preparedSeq = prepared.seq;
+
         // 清理上一次录制遗留的结果卡片状态，确保连续录制/截图不串态
         setRecordingResult(null);
         setRecordingState(null);
@@ -393,6 +411,10 @@ export default function App() {
 
         const img = new Image();
         img.onload = () => {
+          // 若用户在解码期间已退出截图或切换了新快照，直接丢弃，绝不把透明全屏窗口重新拉起
+          if (overlayLoadEpochRef.current !== myEpoch || !overlayActiveRef.current) {
+            return;
+          }
           const canvas = desktopCanvasRef.current;
           if (canvas) {
             const curDpr = window.devicePixelRatio || 1;
@@ -418,12 +440,17 @@ export default function App() {
             open: true,
             intent: prepared.intent === 'record' ? 'record' : fallbackIntent,
           });
-          // 等待双帧合成（确保首帧位图与覆盖层 UI 已提交到 WebView2 合成器）再瞬时显形，彻底消除首次按 F1 闪烁
-          window.requestAnimationFrame(() => {
-            window.requestAnimationFrame(() => {
-              void captureBridge.presentPreparedOverlay();
-            });
-          });
+          // 使用不受隐藏窗口节流阻塞的短定时器（16ms）让首帧完成提交，再携带 seq 显形，彻底杜绝双 rAF 挂起竞态
+          if (overlayPresentTimerRef.current !== null) {
+            window.clearTimeout(overlayPresentTimerRef.current);
+          }
+          overlayPresentTimerRef.current = window.setTimeout(() => {
+            overlayPresentTimerRef.current = null;
+            if (overlayLoadEpochRef.current !== myEpoch || !overlayActiveRef.current) {
+              return;
+            }
+            void captureBridge.presentPreparedOverlay(preparedSeq);
+          }, 16);
         };
         img.src = prepared.frame.dataUrl;
       } finally {
@@ -459,20 +486,22 @@ export default function App() {
     });
 
     return () => {
+      cancelPendingOverlayPresent();
       window.removeEventListener('snaplite:overlay-activate', onDomActivate);
       window.removeEventListener('focus', onWakeFocus);
       document.removeEventListener('visibilitychange', onWakeVisibility);
       unlisten?.();
     };
-  }, [isDesktopRuntime, isOverlayWindow]);
+  }, [isDesktopRuntime, isOverlayWindow, cancelPendingOverlayPresent]);
 
-  // 平滑无抖动退出选区：桌面覆盖层先隐藏原生窗口，再卸载 React 覆盖层 DOM，彻底消除退出时的白闪/震动感
+  // 平滑无抖动退出选区：立即作废任何待显形定时器并隐藏原生窗口，再卸载 React 覆盖层 DOM
   const closeCaptureOverlayCleanly = useCallback(async () => {
+    cancelPendingOverlayPresent();
     if (isOverlayWindow) {
       await captureBridge.hideCaptureOverlay();
     }
     setCaptureOverlayState({ open: false, intent: 'capture' });
-  }, [isOverlayWindow]);
+  }, [isOverlayWindow, cancelPendingOverlayPresent]);
 
   // 创建屏幕贴图（Pin）
   const createPinFromDataUrl = useCallback(
@@ -489,6 +518,7 @@ export default function App() {
         seq,
       });
 
+      cancelPendingOverlayPresent();
       if (isOverlayWindow) {
         await captureBridge.hideCaptureOverlay();
       }
@@ -542,7 +572,7 @@ export default function App() {
       }
       showToast('已贴到屏幕（拖拽四周边缘缩放 · 滚轮微调 · 右键菜单）');
     },
-    [settings.namingTemplate, isDesktopRuntime, isOverlayWindow, appendHistory, showToast]
+    [settings.namingTemplate, isDesktopRuntime, isOverlayWindow, appendHistory, showToast, cancelPendingOverlayPresent]
   );
 
   // 复制截图并关闭选区
@@ -629,6 +659,7 @@ export default function App() {
   // 进入选框录制准备态（极简静默录制条，支持零 UI 纯静默录制或选区外可点击迷你停止胶囊）
   const handleEnterRegionRecording = useCallback(
     (mode: RecordingFormat, rect: CaptureRect) => {
+      cancelPendingOverlayPresent();
       setCaptureOverlayState({ open: false, intent: 'capture' });
       setRecordingState({
         mode,
@@ -644,7 +675,7 @@ export default function App() {
         silentHidden: false,
       });
     },
-    [settings]
+    [settings, cancelPendingOverlayPresent]
   );
 
   const computePhysicalRecordingPillRect = useCallback((targetRect: CaptureRect) => {
@@ -733,7 +764,7 @@ export default function App() {
       } catch (err) {
         setRecordingState(null);
         if (isOverlayWindow) {
-          await captureBridge.setOverlayRecordingPillMode({ active: false });
+          cancelPendingOverlayPresent();
           await captureBridge.hideCaptureOverlay();
         }
         const msg = err instanceof Error ? err.message : String(err);
@@ -749,6 +780,7 @@ export default function App() {
       settings.mp4BitratePreset,
       settings.shortcuts.pauseRecording,
       showToast,
+      cancelPendingOverlayPresent,
     ]
   );
 
@@ -963,12 +995,12 @@ export default function App() {
   }, [recordingState, isOverlayWindow, isDesktopRuntime, settings.namingTemplate, appendHistory, showToast]);
 
   const handleCloseRecordingResult = useCallback(() => {
+    cancelPendingOverlayPresent();
     setRecordingResult(null);
     if (isOverlayWindow) {
-      void captureBridge.setOverlayResultToastMode({ active: false });
       void captureBridge.hideCaptureOverlay();
     }
-  }, [isOverlayWindow]);
+  }, [isOverlayWindow, cancelPendingOverlayPresent]);
 
   // 监听原生托盘右键菜单与 F8 暂停键发来的暂停/停止录制信号
   const stopRecordingHandlerRef = useRef(handleStopRecording);
@@ -1023,11 +1055,11 @@ export default function App() {
     }
     setRecordingState(null);
     if (isOverlayWindow) {
-      await captureBridge.setOverlayRecordingPillMode({ active: false });
+      cancelPendingOverlayPresent();
       await captureBridge.hideCaptureOverlay();
     }
     showToast('已放弃本次选框录制');
-  }, [recordingState, isOverlayWindow, showToast]);
+  }, [recordingState, isOverlayWindow, showToast, cancelPendingOverlayPresent]);
 
   // Tauri 桌面端主窗口监听系统级全局快捷键回退事件（F3 历史贴图回退 / Shift+F3 显隐原生贴图）
   useEffect(() => {

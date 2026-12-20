@@ -227,6 +227,9 @@ pub trait PlatformCaptureBackend: Send + Sync {
     /// 以置顶且不抢占焦点的模式定位并显示覆盖层/迷你胶囊/结果通知小窗
     fn position_overlay_no_activate(&self, _raw_hwnd: isize, _rect: CaptureRect) {}
 
+    /// 立即取消置顶并隐藏覆盖层窗口（防止关闭后残留透明置顶层锁死桌面点击）
+    fn hide_overlay_window(&self, _raw_hwnd: isize) {}
+
     /// 静默启动驻留系统托盘后弹出轻量无焦点抢占的就绪提示卡片（不受系统勿扰模式吞通知影响）
     fn show_tray_startup_notice(&self, _title: &str, _subtitle: &str) {}
 

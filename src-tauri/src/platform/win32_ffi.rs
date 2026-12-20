@@ -73,9 +73,13 @@ pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const SW_SHOW: i32 = 5;
 pub const SW_RESTORE: i32 = 9;
 pub const HWND_TOPMOST: HWND = -1;
+pub const HWND_NOTOPMOST: HWND = -2;
+pub const SWP_NOSIZE: UINT = 0x0001;
+pub const SWP_NOMOVE: UINT = 0x0002;
 pub const SWP_NOZORDER: UINT = 0x0004;
 pub const SWP_NOACTIVATE: UINT = 0x0010;
 pub const SWP_SHOWWINDOW: UINT = 0x0040;
+pub const SWP_HIDEWINDOW: UINT = 0x0080;
 pub const SPI_GETWORKAREA: UINT = 0x0030;
 pub const KEYEVENTF_KEYUP: DWORD = 0x0002;
 

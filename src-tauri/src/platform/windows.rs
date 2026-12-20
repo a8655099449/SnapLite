@@ -2831,6 +2831,10 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
         position_win32_overlay_no_activate(raw_hwnd, rect);
     }
 
+    fn hide_overlay_window(&self, raw_hwnd: isize) {
+        hide_win32_overlay(raw_hwnd);
+    }
+
     fn show_tray_startup_notice(&self, title: &str, subtitle: &str) {
         spawn_win32_tray_startup_toast(title, subtitle);
     }
@@ -3198,6 +3202,26 @@ fn position_win32_overlay_no_activate(raw_hwnd: isize, rect: CaptureRect) {
             rect.height.max(1) as i32,
             SWP_SHOWWINDOW | SWP_NOACTIVATE,
         );
+    }
+}
+
+fn hide_win32_overlay(raw_hwnd: isize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    disable_win32_dwm_transitions(raw_hwnd);
+    unsafe {
+        let hwnd = raw_hwnd as HWND;
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+        );
+        let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
 

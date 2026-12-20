@@ -763,10 +763,16 @@ test('first-F1 flash fix, F1/F8 shortcut defaults, dynamic tray menu, NSIS hooks
   assert.equal(DEFAULT_SETTINGS.recordSystemAudio, true);
   assert.equal(DEFAULT_SETTINGS.launchAtLogin, true);
 
-  // 2. 首次按 F1 防闪烁：?overlay=1 初始透明背景 + 600ms 兜底 + 双 rAF 显形
+  // 2. 首次按 F1 防闪烁且关闭后绝不重新拉起透明全屏置顶层锁死桌面
   assert.ok(indexHtml.includes('overlay=1') && indexHtml.includes('transparent'));
-  assert.ok(libRs.includes('Duration::from_millis(600)'));
-  assert.match(appTsx, /requestAnimationFrame\(\(\) => \{\s*window\.requestAnimationFrame/);
+  assert.ok(libRs.includes('overlay_session_active') && libRs.includes('invalidate_overlay_session'));
+  assert.ok(libRs.includes('force_hide_overlay_window') && libRs.includes('set_ignore_cursor_events(true)'));
+  assert.ok(libRs.includes('set_always_on_top(false)') && libRs.includes('hide_overlay_window'));
+  assert.ok(libRs.includes('present_overlay_on_main_thread(&app_show, Some(seq))'));
+  assert.ok(libRs.includes('Duration::from_millis(220)'));
+  assert.ok(appTsx.includes('overlayLoadEpochRef') && appTsx.includes('cancelPendingOverlayPresent'));
+  assert.ok(appTsx.includes('presentPreparedOverlay(preparedSeq)'));
+  assert.doesNotMatch(appTsx, /requestAnimationFrame\(\(\) => \{\s*window\.requestAnimationFrame/);
 
   // 3. 托盘动态图标（Idle/Recording/Paused）、移除左键点击截图、右键增加暂停与停止按钮
   assert.ok(libRs.includes('TrayIconBuilder::with_id("main-tray")'));

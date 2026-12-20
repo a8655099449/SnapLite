@@ -757,6 +757,7 @@ export const captureBridge = {
     frame: CaptureFrame;
     windows: WindowRectInfo[];
     intent: string;
+    seq?: number;
   } | null> {
     const invoke = getTauriInvoke();
     if (!invoke) return null;
@@ -764,13 +765,14 @@ export const captureBridge = {
       frame: CaptureFrame;
       windows: WindowRectInfo[];
       intent: string;
+      seq?: number;
     } | null>('consume_prepared_overlay');
   },
 
-  async presentPreparedOverlay(): Promise<void> {
+  async presentPreparedOverlay(seq?: number): Promise<void> {
     const invoke = getTauriInvoke();
     if (invoke) {
-      await invoke<void>('present_prepared_overlay');
+      await invoke<void>('present_prepared_overlay', { seq: seq ?? null });
     }
   },
 
