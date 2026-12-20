@@ -766,7 +766,7 @@ test('first-F1 flash fix, F1/F8 shortcut defaults, dynamic tray menu, NSIS hooks
   // 2. 首次按 F1 防闪烁：?overlay=1 初始透明背景 + 600ms 兜底 + 双 rAF 显形
   assert.ok(indexHtml.includes('overlay=1') && indexHtml.includes('transparent'));
   assert.ok(libRs.includes('Duration::from_millis(600)'));
-  assert.ok(appTsx.includes('requestAnimationFrame(() => {\n            window.requestAnimationFrame'));
+  assert.match(appTsx, /requestAnimationFrame\(\(\) => \{\s*window\.requestAnimationFrame/);
 
   // 3. 托盘动态图标（Idle/Recording/Paused）、移除左键点击截图、右键增加暂停与停止按钮
   assert.ok(libRs.includes('TrayIconBuilder::with_id("main-tray")'));
