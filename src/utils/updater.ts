@@ -32,6 +32,76 @@ export interface UpdateCheckResult {
   errorMessage?: string;
 }
 
+export type UpdateInstallPhase =
+  | 'idle'
+  | 'available'
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'ready-to-restart'
+  | 'error';
+
+export interface UpdateInstallProgress {
+  phase: Exclude<UpdateInstallPhase, 'idle' | 'available'>;
+  version: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message?: string;
+}
+
+const ALLOWED_UPDATE_HOSTS: ReadonlySet<string> = new Set([
+  'releases.kkjss.top',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+export function isAllowedUpdateDownloadUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    return ALLOWED_UPDATE_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeInstallerFilename(rawName: string): string {
+  const base = rawName.trim().split(/[\\/]/).pop() ?? '';
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.+/g, '.');
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return 'SnapLite-Setup.exe';
+  }
+  if (!/\.(exe|msi)$/i.test(cleaned)) {
+    return `${cleaned}.exe`;
+  }
+  return cleaned;
+}
+
+export function pickPreferredInstallerAsset(assets: ReleaseAssetInfo[]): ReleaseAssetInfo | null {
+  if (!Array.isArray(assets) || assets.length === 0) return null;
+  const usable = assets.filter((a) => isAllowedUpdateDownloadUrl(a.browserDownloadUrl));
+  if (usable.length === 0) return null;
+
+  // 优先选择 Windows x64 NSIS setup.exe（支持无 UAC 弹窗静默覆盖与无感后台预安装）
+  const nsisSetup = usable.find((a) => /setup\.exe$/i.test(a.name) && /x64/i.test(a.name));
+  if (nsisSetup) return nsisSetup;
+
+  const anySetupExe = usable.find((a) => /setup\.exe$/i.test(a.name));
+  if (anySetupExe) return anySetupExe;
+
+  const anyExe = usable.find((a) => /\.exe$/i.test(a.name));
+  if (anyExe) return anyExe;
+
+  const x64Msi = usable.find((a) => /\.msi$/i.test(a.name) && /x64/i.test(a.name));
+  if (x64Msi) return x64Msi;
+
+  return usable.find((a) => /\.msi$/i.test(a.name)) ?? null;
+}
+
 export interface UpdaterOptions {
   repo?: string;
   currentVersion?: string;

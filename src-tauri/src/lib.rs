@@ -1,4 +1,5 @@
 pub mod platform;
+pub mod updater;
 
 use std::collections::HashMap;
 use std::fs;
@@ -87,6 +88,7 @@ pub struct AppNativeState {
     pub tray_record_item: Mutex<Option<MenuItem<Wry>>>,
     pub tray_pause_item: Mutex<Option<MenuItem<Wry>>>,
     pub tray_stop_item: Mutex<Option<MenuItem<Wry>>>,
+    pub pending_update_restart: Mutex<Option<updater::PendingUpdateRestart>>,
 }
 
 fn default_start_capture_shortcut() -> String {
@@ -1493,6 +1495,78 @@ fn open_in_folder(file_path: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    url: String,
+    asset_name: String,
+    version: String,
+    expected_sha256: Option<String>,
+    total_bytes: u64,
+) -> Result<updater::UpdateInstallResult, String> {
+    let app_for_task = app.clone();
+    let ver_fallback = version.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        updater::download_and_install_update_blocking(
+            &app_for_task,
+            &url,
+            &asset_name,
+            &version,
+            expected_sha256.as_deref(),
+            total_bytes,
+        )
+    })
+    .await
+    .map_err(|e| format!("更新任务异常中止：{e}"))?;
+
+    match res {
+        Ok(pending) => {
+            let target_version = pending.target_version.clone();
+            if let Ok(mut guard) = app.state::<AppNativeState>().pending_update_restart.lock() {
+                *guard = Some(pending);
+            }
+            Ok(updater::UpdateInstallResult {
+                ok: true,
+                version: target_version,
+                error: None,
+            })
+        }
+        Err(err) => Ok(updater::UpdateInstallResult {
+            ok: false,
+            version: ver_fallback.trim().trim_start_matches(['v', 'V']).to_string(),
+            error: Some(err),
+        }),
+    }
+}
+
+#[tauri::command]
+fn get_pending_update_restart(
+    state: State<'_, AppNativeState>,
+) -> Result<Option<updater::PendingUpdateRestart>, String> {
+    let guard = state
+        .pending_update_restart
+        .lock()
+        .map_err(|e| e.to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn restart_to_apply_update(app: AppHandle) -> Result<(), String> {
+    let pending = {
+        let state = app.state::<AppNativeState>();
+        let guard = state
+            .pending_update_restart
+            .lock()
+            .map_err(|e| e.to_string())?;
+        guard.clone()
+    }
+    .ok_or_else(|| "当前没有已安装完成待重启的新版本".to_string())?;
+
+    updater::spawn_relaunch_after_exit(&pending)?;
+    app.exit(0);
+    Ok(())
+}
+
 fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<AppNativeState>();
     let initial_autostart = state.backend.get_launch_at_login().unwrap_or(false);
@@ -1682,6 +1756,7 @@ pub fn run() {
         tray_record_item: Mutex::new(None),
         tray_pause_item: Mutex::new(None),
         tray_stop_item: Mutex::new(None),
+        pending_update_restart: Mutex::new(None),
     };
 
     let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
@@ -1716,6 +1791,7 @@ pub fn run() {
         .plugin(shortcut_plugin)
         .manage(native_state)
         .setup(|app| {
+            updater::cleanup_old_binary_on_startup();
             setup_system_tray(app.handle())?;
 
             let state = app.state::<AppNativeState>();
@@ -1823,7 +1899,10 @@ pub fn run() {
             set_overlay_click_through,
             set_overlay_recording_pill_mode,
             set_overlay_result_toast_mode,
-            open_in_folder
+            open_in_folder,
+            download_and_install_update,
+            get_pending_update_restart,
+            restart_to_apply_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running SnapLite desktop application");

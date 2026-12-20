@@ -1,7 +1,14 @@
 !macro NSIS_HOOK_PREINSTALL
-  ; 覆盖安装前先结束正在运行的 SnapLite 进程，避免可执行文件被占用导致覆盖失败
-  nsExec::Exec 'taskkill /F /IM "${MAINBINARYNAME}.exe" /T'
-  nsExec::Exec 'taskkill /F /IM "SnapLite.exe" /T'
+  ; 客户端后台静默更新时（存在标记文件）：先将运行中的主程序改名以让位给新版覆盖，不强杀当前进程，等用户点击「更新并重启」再切换
+  IfFileExists "$TEMP\snaplite-update-stage.flag" 0 snaplite_manual_install
+    Delete "$INSTDIR\${MAINBINARYNAME}.exe.old"
+    Rename "$INSTDIR\${MAINBINARYNAME}.exe" "$INSTDIR\${MAINBINARYNAME}.exe.old"
+    Goto snaplite_preinstall_done
+  snaplite_manual_install:
+    ; 手动覆盖安装前先结束正在运行的 SnapLite 进程，避免可执行文件被占用导致覆盖失败
+    nsExec::Exec 'taskkill /F /IM "${MAINBINARYNAME}.exe" /T'
+    nsExec::Exec 'taskkill /F /IM "SnapLite.exe" /T'
+  snaplite_preinstall_done:
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

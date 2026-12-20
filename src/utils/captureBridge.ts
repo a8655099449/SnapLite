@@ -12,6 +12,7 @@ import type {
 } from '../types/snaplite';
 import { getSimulatedDesktopWindows } from './desktopSceneRenderer';
 import { StreamingGifEncoder } from './gifEncoder';
+import type { UpdateInstallProgress } from './updater';
 
 type TauriInvokeFn = <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 type TauriListenFn = <T = unknown>(
@@ -855,5 +856,94 @@ export const captureBridge = {
       openPath: params.openPath ?? null,
       accentKind: params.accentKind ?? 'info',
     });
+  },
+
+  async downloadAndInstallUpdate(params: {
+    url: string;
+    assetName: string;
+    version: string;
+    expectedSha256?: string;
+    totalBytes?: number;
+    onProgress?: (progress: UpdateInstallProgress) => void;
+  }): Promise<{ ok: boolean; version: string; error?: string }> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      let unlisten: (() => void) | null = null;
+      try {
+        if (params.onProgress) {
+          unlisten = await listenTauriEvent<UpdateInstallProgress>(
+            'snaplite://update-progress',
+            (payload) => params.onProgress?.(payload)
+          );
+        }
+        return await invoke<{ ok: boolean; version: string; error?: string }>(
+          'download_and_install_update',
+          {
+            url: params.url,
+            assetName: params.assetName,
+            version: params.version,
+            expectedSha256: params.expectedSha256 ?? null,
+            totalBytes: Math.max(0, Math.round(params.totalBytes ?? 0)),
+          }
+        );
+      } finally {
+        unlisten?.();
+      }
+    }
+
+    // Web 预览沙箱：模拟真实的后台下载 -> SHA-256 校验 -> 后台静默安装阶段，便于无桌面环境完整体验交互流程
+    const cleanVersion = params.version.trim().replace(/^v/i, '');
+    const total = Math.max(2_400_000, params.totalBytes ?? 2_400_000);
+    const delay = (ms: number) => new Promise<void>((r) => globalThis.setTimeout(r, ms));
+    const steps = [18, 42, 68, 91, 100];
+    for (const pct of steps) {
+      params.onProgress?.({
+        phase: 'downloading',
+        version: cleanVersion,
+        downloadedBytes: Math.round((total * pct) / 100),
+        totalBytes: total,
+        percent: pct,
+      });
+      await delay(140);
+    }
+    params.onProgress?.({
+      phase: 'verifying',
+      version: cleanVersion,
+      downloadedBytes: total,
+      totalBytes: total,
+      percent: 100,
+    });
+    await delay(220);
+    params.onProgress?.({
+      phase: 'installing',
+      version: cleanVersion,
+      downloadedBytes: total,
+      totalBytes: total,
+      percent: 100,
+    });
+    await delay(320);
+    params.onProgress?.({
+      phase: 'ready-to-restart',
+      version: cleanVersion,
+      downloadedBytes: total,
+      totalBytes: total,
+      percent: 100,
+    });
+    return { ok: true, version: cleanVersion };
+  },
+
+  async restartToApplyUpdate(): Promise<{ ok: boolean; simulated?: boolean }> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('restart_to_apply_update');
+      return { ok: true };
+    }
+    return { ok: true, simulated: true };
+  },
+
+  async getPendingUpdateRestart(): Promise<{ targetVersion: string } | null> {
+    const invoke = getTauriInvoke();
+    if (!invoke) return null;
+    return invoke<{ targetVersion: string } | null>('get_pending_update_restart');
   },
 };

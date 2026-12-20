@@ -43,10 +43,10 @@ import {
   formatKeyboardEventToShortcut,
 } from '../utils/shortcuts';
 import {
-  checkForUpdates,
-  getSkippedVersion,
-  setSkippedVersion,
+  pickPreferredInstallerAsset,
   type UpdateCheckResult,
+  type UpdateInstallPhase,
+  type UpdateInstallProgress,
 } from '../utils/updater';
 
 let shortcutCaptureLockActive = false;
@@ -71,6 +71,16 @@ interface SettingsModalProps {
   onTriggerCaptureFromEmpty: () => void;
   onHideToTray: () => void;
   onNotify: (msg: string) => void;
+  updateResult: UpdateCheckResult | null;
+  updatePhase: UpdateInstallPhase;
+  updateProgress: UpdateInstallProgress | null;
+  updateError: string | null;
+  checkingUpdate: boolean;
+  skippedVersion: string | null;
+  onCheckUpdates: (force: boolean) => void;
+  onStartUpdateInstall: () => void;
+  onSkipUpdateVersion: (version: string | null) => void;
+  onRestartToApplyUpdate: () => void;
 }
 
 const FALLBACK_SHORTCUT_PRESETS: Record<keyof ShortcutConfig, string> = {
@@ -125,6 +135,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onTriggerCaptureFromEmpty,
   onHideToTray,
   onNotify,
+  updateResult,
+  updatePhase,
+  updateProgress,
+  updateError,
+  checkingUpdate,
+  skippedVersion,
+  onCheckUpdates,
+  onStartUpdateInstall,
+  onSkipUpdateVersion,
+  onRestartToApplyUpdate,
 }) => {
   const [recordingShortcutKey, setRecordingShortcutKey] = useState<
     keyof ShortcutConfig | null
@@ -138,9 +158,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     ok: true,
     errors: {},
   });
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
-  const [skippedVer, setSkippedVer] = useState<string | null>(() => getSkippedVersion());
 
   useEffect(() => {
     void captureBridge.checkPermissions().then(setPermissions);
@@ -262,23 +279,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     [settings.namingTemplate, settings.imageFormat]
   );
 
-  const handleManualUpdateCheck = async (force: boolean) => {
-    setCheckingUpdate(true);
-    try {
-      const res = await checkForUpdates({
-        repo: settings.githubRepo,
-        force,
-      });
-      setUpdateResult(res);
-      if (res.status === 'up-to-date') {
-        onNotify(`当前 v${APP_VERSION} 已是最新版本`);
-      } else if (res.status === 'update-available') {
-        onNotify(`发现新版本 v${res.latestVersion}`);
-      }
-    } finally {
-      setCheckingUpdate(false);
-    }
-  };
+  const preferredInstaller = useMemo(
+    () => (updateResult ? pickPreferredInstallerAsset(updateResult.assets) : null),
+    [updateResult]
+  );
+  const isUpdateBusy =
+    updatePhase === 'downloading' ||
+    updatePhase === 'verifying' ||
+    updatePhase === 'installing';
 
   const navItems: Array<{ id: SettingsTabId; label: string; icon: React.ReactNode }> = [
     { id: 'general', label: '常规与快捷键', icon: <Sliders className="h-4 w-4" /> },
@@ -1244,8 +1252,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     <button
                       type="button"
-                      disabled={checkingUpdate}
-                      onClick={() => void handleManualUpdateCheck(true)}
+                      disabled={checkingUpdate || isUpdateBusy}
+                      onClick={() => onCheckUpdates(true)}
                       className="flex h-[34px] items-center gap-1.5 rounded-lg bg-sky-600 px-4 text-xs font-medium whitespace-nowrap text-white hover:bg-sky-500 disabled:opacity-50"
                     >
                       <RefreshCw
@@ -1255,14 +1263,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </div>
 
-                  {skippedVer && (
+                  {skippedVersion && (
                     <div className="flex items-center justify-between rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-400">
-                      <span>已设置跳过版本：v{skippedVer}</span>
+                      <span>已设置跳过版本：v{skippedVersion}</span>
                       <button
                         type="button"
                         onClick={() => {
-                          setSkippedVersion(null);
-                          setSkippedVer(null);
+                          onSkipUpdateVersion(null);
                           onNotify('已取消跳过版本限制');
                         }}
                         className="font-medium text-sky-600 hover:underline dark:text-sky-400"
@@ -1277,9 +1284,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       data-testid="update-check-result"
                       className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 text-xs dark:border-slate-800 dark:bg-slate-950/60"
                     >
-                      <div className="flex items-center justify-between">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2 font-semibold">
-                          {updateResult.status === 'update-available' ? (
+                          {updatePhase === 'ready-to-restart' ? (
+                            <>
+                              <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+                              <span>
+                                新版本 v{updateProgress?.version || updateResult.latestVersion} 已在后台安装完成
+                              </span>
+                            </>
+                          ) : isUpdateBusy ? (
+                            <>
+                              <RefreshCw className="h-4 w-4 animate-spin text-sky-500" />
+                              <span>
+                                {updatePhase === 'downloading'
+                                  ? `正在下载 v${updateResult.latestVersion}（${updateProgress?.percent ?? 0}%）`
+                                  : updatePhase === 'verifying'
+                                    ? `正在校验安装包完整性...`
+                                    : `正在后台静默安装 v${updateResult.latestVersion}...`}
+                              </span>
+                            </>
+                          ) : updatePhase === 'error' ? (
+                            <>
+                              <AlertTriangle className="h-4 w-4 text-amber-500" />
+                              <span>{updateError || '下载或安装失败'}</span>
+                            </>
+                          ) : updateResult.status === 'update-available' ? (
                             <>
                               <ShieldCheck className="h-4 w-4 text-sky-500" />
                               <span>发现新版本 v{updateResult.latestVersion}</span>
@@ -1300,20 +1330,109 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           )}
                         </div>
 
-                        {updateResult.status === 'update-available' && (
+                        {updatePhase === 'ready-to-restart' ? (
                           <button
                             type="button"
-                            onClick={() => {
-                              setSkippedVersion(updateResult.latestVersion);
-                              setSkippedVer(updateResult.latestVersion);
-                              setUpdateResult({ ...updateResult, status: 'skipped' });
-                            }}
-                            className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                            onClick={onRestartToApplyUpdate}
+                            className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium whitespace-nowrap text-white transition-colors hover:bg-emerald-500"
                           >
-                            跳过此版本
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            <span>更新并重启</span>
                           </button>
-                        )}
+                        ) : updatePhase === 'error' ? (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => onSkipUpdateVersion(updateResult.latestVersion)}
+                              className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                            >
+                              跳过此版本
+                            </button>
+                            <button
+                              type="button"
+                              onClick={onStartUpdateInstall}
+                              className="flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-white transition-colors hover:bg-sky-500"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              <span>重试下载</span>
+                            </button>
+                          </div>
+                        ) : !isUpdateBusy && updateResult.status === 'update-available' ? (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => onSkipUpdateVersion(updateResult.latestVersion)}
+                              className="rounded-lg px-2.5 py-1.5 text-xs text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+                            >
+                              跳过此版本
+                            </button>
+                            <button
+                              type="button"
+                              onClick={onStartUpdateInstall}
+                              className="flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-medium whitespace-nowrap text-white transition-colors hover:bg-sky-500"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              <span>下载并安装</span>
+                            </button>
+                          </div>
+                        ) : null}
                       </div>
+
+                      {isUpdateBusy && (
+                        <div className="mt-3 space-y-1.5">
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                            <div
+                              className="h-full rounded-full bg-sky-500 transition-all duration-200"
+                              style={{
+                                width: `${
+                                  updatePhase === 'downloading'
+                                    ? Math.max(4, updateProgress?.percent ?? 0)
+                                    : 100
+                                }%`,
+                              }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                            <span>
+                              {updatePhase === 'downloading'
+                                ? '下载完成后将自动校验并静默安装，不影响当前使用'
+                                : updatePhase === 'verifying'
+                                  ? '正在核对 SHA-256 签名指纹'
+                                  : '正在后台覆盖安装新版本，完成后提示重启'}
+                            </span>
+                            {updatePhase === 'downloading' &&
+                              updateProgress &&
+                              updateProgress.totalBytes > 0 && (
+                                <span className="font-mono tabular-nums">
+                                  {formatBytes(updateProgress.downloadedBytes)} /{' '}
+                                  {formatBytes(updateProgress.totalBytes)}
+                                </span>
+                              )}
+                          </div>
+                        </div>
+                      )}
+
+                      {updatePhase === 'ready-to-restart' && (
+                        <p className="mt-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+                          安装包已静默安装就绪。点击「更新并重启」后，客户端将自动退出并启动新版本。
+                        </p>
+                      )}
+
+                      {preferredInstaller &&
+                        updatePhase === 'available' &&
+                        updateResult.status === 'update-available' && (
+                        <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          <span>{preferredInstaller.name}</span>
+                          {preferredInstaller.size > 0 && (
+                            <span>· {formatBytes(preferredInstaller.size)}</span>
+                          )}
+                          {preferredInstaller.sha256 && (
+                            <span className="text-emerald-600 dark:text-emerald-400">
+                              · SHA-256 已就绪
+                            </span>
+                          )}
+                        </div>
+                      )}
 
                       {updateResult.releaseNotes && (
                         <p className="mt-2 whitespace-pre-line text-slate-600 dark:text-slate-400">

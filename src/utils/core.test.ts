@@ -56,7 +56,10 @@ import {
   UPDATE_COOLDOWN_MS,
   checkForUpdates,
   computeSha256Hex,
+  isAllowedUpdateDownloadUrl,
+  pickPreferredInstallerAsset,
   resetUpdaterMemoryCache,
+  sanitizeInstallerFilename,
   setSkippedVersion,
   verifyAssetSha256,
 } from './updater';
@@ -849,3 +852,72 @@ test('tool-specific cursors, default-audio migration, exact pin position, non-si
   assert.ok(libRs.includes('active_recording_border_rect') && libRs.includes('update_recording_border'));
 });
 
+test('in-app background auto-updater validates URLs, picks NSIS setup exe, stages non-blocking install, and relaunches cleanly', () => {
+  // 1. HTTPS 白名单校验（防恶意域名/明文 HTTP）
+  assert.equal(
+    isAllowedUpdateDownloadUrl('https://releases.kkjss.top/snaplite/SnapLite_0.1.10_x64-setup.exe'),
+    true
+  );
+  assert.equal(
+    isAllowedUpdateDownloadUrl(
+      'https://github.com/a8655099449/SnapLite/releases/download/v0.1.10/SnapLite_0.1.10_x64-setup.exe'
+    ),
+    true
+  );
+  assert.equal(
+    isAllowedUpdateDownloadUrl('https://objects.githubusercontent.com/snaplite/setup.exe'),
+    true
+  );
+  assert.equal(isAllowedUpdateDownloadUrl('http://releases.kkjss.top/setup.exe'), false);
+  assert.equal(isAllowedUpdateDownloadUrl('https://evil.example.com/setup.exe'), false);
+  assert.equal(isAllowedUpdateDownloadUrl('not-a-url'), false);
+
+  // 2. 安装包文件名清洗（防路径穿越）
+  assert.equal(
+    sanitizeInstallerFilename('../../evil/SnapLite_0.1.10_x64-setup.exe'),
+    'SnapLite_0.1.10_x64-setup.exe'
+  );
+  assert.equal(sanitizeInstallerFilename('...'), 'SnapLite-Setup.exe');
+  assert.equal(sanitizeInstallerFilename('installer'), 'installer.exe');
+
+  // 3. 优先选中受信任域名的 Windows x64 NSIS setup.exe
+  const picked = pickPreferredInstallerAsset([
+    {
+      name: 'SnapLite_0.1.10_x64_en-US.msi',
+      browserDownloadUrl: 'https://releases.kkjss.top/snaplite/SnapLite_0.1.10_x64_en-US.msi',
+      size: 3_100_000,
+    },
+    {
+      name: 'SnapLite_0.1.10_x64-setup.exe',
+      browserDownloadUrl: 'https://evil.example.com/SnapLite_0.1.10_x64-setup.exe',
+      size: 2_300_000,
+    },
+    {
+      name: 'SnapLite_0.1.10_x64-setup.exe',
+      browserDownloadUrl: 'https://releases.kkjss.top/snaplite/SnapLite_0.1.10_x64-setup.exe',
+      size: 2_400_000,
+    },
+  ]);
+  assert.ok(picked);
+  assert.equal(picked.name, 'SnapLite_0.1.10_x64-setup.exe');
+  assert.equal(picked.browserDownloadUrl, 'https://releases.kkjss.top/snaplite/SnapLite_0.1.10_x64-setup.exe');
+
+  // 4. Rust updater 模块、lib.rs 命令与 NSIS 后台无强杀更新钩子契约
+  const root = process.cwd();
+  const updaterRs = fs.readFileSync(path.join(root, 'src-tauri/src/updater.rs'), 'utf8');
+  const libRs = fs.readFileSync(path.join(root, 'src-tauri/src/lib.rs'), 'utf8');
+  const hooksNsh = fs.readFileSync(path.join(root, 'src-tauri/windows/hooks.nsh'), 'utf8');
+  const bridgeTs = fs.readFileSync(path.join(root, 'src/utils/captureBridge.ts'), 'utf8');
+  const cardTsx = fs.readFileSync(path.join(root, 'src/components/UpdateNotificationCard.tsx'), 'utf8');
+  const settingsTsx = fs.readFileSync(path.join(root, 'src/components/SettingsModal.tsx'), 'utf8');
+
+  assert.ok(updaterRs.includes('is_allowed_download_url') && updaterRs.includes('sha256_file_hex'));
+  assert.ok(updaterRs.includes('UPDATE_STAGE_FLAG_NAME') && updaterRs.includes('spawn_relaunch_after_exit'));
+  assert.ok(updaterRs.includes('Wait-Process') && updaterRs.includes('CREATE_NO_WINDOW'));
+  assert.ok(libRs.includes('mod updater;') && libRs.includes('download_and_install_update'));
+  assert.ok(libRs.includes('restart_to_apply_update') && libRs.includes('cleanup_old_binary_on_startup'));
+  assert.ok(hooksNsh.includes('snaplite-update-stage.flag') && hooksNsh.includes('.exe.old'));
+  assert.ok(bridgeTs.includes('downloadAndInstallUpdate') && bridgeTs.includes('restartToApplyUpdate'));
+  assert.ok(cardTsx.includes('下载并安装') && cardTsx.includes('更新并重启') && cardTsx.includes('跳过'));
+  assert.ok(settingsTsx.includes('下载并安装') && settingsTsx.includes('更新并重启'));
+});

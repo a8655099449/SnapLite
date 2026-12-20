@@ -35,6 +35,7 @@ import {
   SettingsModal,
   isShortcutCaptureGuardActive,
 } from './components/SettingsModal';
+import { UpdateNotificationCard } from './components/UpdateNotificationCard';
 import {
   HISTORY_STORAGE_KEY,
   SETTINGS_STORAGE_KEY,
@@ -76,7 +77,16 @@ import {
 } from './utils/geometry';
 import { formatFileNameFromTemplate } from './utils/naming';
 import { matchesShortcut } from './utils/shortcuts';
-import { scheduleStartupUpdateCheck } from './utils/updater';
+import {
+  checkForUpdates,
+  getSkippedVersion,
+  pickPreferredInstallerAsset,
+  scheduleStartupUpdateCheck,
+  setSkippedVersion,
+  type UpdateCheckResult,
+  type UpdateInstallPhase,
+  type UpdateInstallProgress,
+} from './utils/updater';
 
 interface ActiveRecordingState {
   mode: RecordingFormat;
@@ -124,6 +134,18 @@ export default function App() {
   }>({ open: isDesktopMainWindow, tab: 'general' });
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updatePhase, setUpdatePhase] = useState<UpdateInstallPhase>('idle');
+  const [updateProgress, setUpdateProgress] = useState<UpdateInstallProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateCardVisible, setUpdateCardVisible] = useState(false);
+  const [skippedUpdateVer, setSkippedUpdateVer] = useState<string | null>(() =>
+    getSkippedVersion()
+  );
+  const updateInstallInFlightRef = useRef<boolean>(false);
+  const updatePhaseRef = useRef<UpdateInstallPhase>('idle');
+  updatePhaseRef.current = updatePhase;
   const toastTimerRef = useRef<number | null>(null);
   const desktopCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const seqCounterRef = useRef<number>(1);
@@ -247,6 +269,174 @@ export default function App() {
     void captureBridge.setCloseToTray(settings.closeToTray);
   }, [isDesktopRuntime, isOverlayWindow, settings.shortcuts, settings.closeToTray]);
 
+  const handleApplyUpdateResult = useCallback(
+    (res: UpdateCheckResult, notifyIfUpToDate: boolean) => {
+      setUpdateResult(res);
+      if (res.status === 'update-available') {
+        if (!updateInstallInFlightRef.current && updatePhaseRef.current !== 'ready-to-restart') {
+          setUpdatePhase('available');
+          setUpdateError(null);
+          setUpdateCardVisible(true);
+        }
+        if (notifyIfUpToDate) {
+          showToast(`发现新版本 v${res.latestVersion}`);
+        }
+      } else if (res.status === 'up-to-date') {
+        if (!updateInstallInFlightRef.current && updatePhaseRef.current !== 'ready-to-restart') {
+          setUpdatePhase('idle');
+        }
+        if (notifyIfUpToDate) {
+          showToast(`当前 v${APP_VERSION} 已是最新版本`);
+        }
+      }
+    },
+    [showToast]
+  );
+
+  const handleCheckUpdates = useCallback(
+    async (force: boolean) => {
+      setCheckingUpdate(true);
+      try {
+        const res = await checkForUpdates({
+          repo: settings.githubRepo,
+          force,
+        });
+        handleApplyUpdateResult(res, force);
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [handleApplyUpdateResult, settings.githubRepo]
+  );
+
+  const handleSkipUpdateVersion = useCallback(
+    (version: string | null) => {
+      setSkippedVersion(version);
+      setSkippedUpdateVer(version);
+      if (version) {
+        setUpdateResult((prev) =>
+          prev ? { ...prev, status: 'skipped' } : prev
+        );
+        setUpdatePhase('idle');
+        setUpdateCardVisible(false);
+        showToast(`已跳过版本 v${version}`);
+      }
+    },
+    [showToast]
+  );
+
+  const handleStartUpdateInstall = useCallback(async () => {
+    if (!updateResult || updateInstallInFlightRef.current) return;
+    const asset = pickPreferredInstallerAsset(updateResult.assets);
+    if (!asset) {
+      const msg = '未在当前版本中找到受信任的 Windows 安装包资源';
+      setUpdatePhase('error');
+      setUpdateError(msg);
+      setUpdateCardVisible(true);
+      showToast(msg);
+      return;
+    }
+
+    updateInstallInFlightRef.current = true;
+    setUpdateError(null);
+    setUpdatePhase('downloading');
+    setUpdateProgress({
+      phase: 'downloading',
+      version: updateResult.latestVersion,
+      downloadedBytes: 0,
+      totalBytes: asset.size || 0,
+      percent: 1,
+    });
+    setUpdateCardVisible(true);
+
+    try {
+      const installRes = await captureBridge.downloadAndInstallUpdate({
+        url: asset.browserDownloadUrl,
+        assetName: asset.name,
+        version: updateResult.latestVersion,
+        expectedSha256: asset.sha256,
+        totalBytes: asset.size,
+        onProgress: (p) => {
+          setUpdatePhase(p.phase);
+          setUpdateProgress(p);
+        },
+      });
+      if (installRes.ok) {
+        setUpdatePhase('ready-to-restart');
+        setUpdateProgress({
+          phase: 'ready-to-restart',
+          version: installRes.version || updateResult.latestVersion,
+          downloadedBytes: asset.size || 0,
+          totalBytes: asset.size || 0,
+          percent: 100,
+        });
+        setUpdateCardVisible(true);
+        showToast(`新版本 v${installRes.version || updateResult.latestVersion} 已在后台安装完成，点击「更新并重启」即可使用`);
+      } else {
+        const errMsg = installRes.error || '后台下载或安装失败，请稍后重试';
+        setUpdatePhase('error');
+        setUpdateError(errMsg);
+        setUpdateCardVisible(true);
+        showToast(errMsg);
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '后台更新出现异常，请稍后重试';
+      setUpdatePhase('error');
+      setUpdateError(errMsg);
+      setUpdateCardVisible(true);
+      showToast(errMsg);
+    } finally {
+      updateInstallInFlightRef.current = false;
+    }
+  }, [showToast, updateResult]);
+
+  const handleRestartToApplyUpdate = useCallback(async () => {
+    try {
+      const res = await captureBridge.restartToApplyUpdate();
+      if (res.simulated) {
+        const ver = updateProgress?.version || updateResult?.latestVersion || '';
+        setUpdateCardVisible(false);
+        showToast(`预览模式：桌面端将自动退出并启动新版本 v${ver}`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '重启切换新版本失败';
+      setUpdatePhase('error');
+      setUpdateError(msg);
+      setUpdateCardVisible(true);
+      showToast(msg);
+    }
+  }, [showToast, updateProgress, updateResult]);
+
+  // 桌面端启动时检查是否已有后台安装完毕待重启的新版本
+  useEffect(() => {
+    if (!isDesktopMainWindow) return;
+    void captureBridge
+      .getPendingUpdateRestart()
+      .then((pending) => {
+        if (!pending?.targetVersion) return;
+        setUpdateResult((prev) =>
+          prev ?? {
+            status: 'update-available',
+            currentVersion: APP_VERSION,
+            latestVersion: pending.targetVersion,
+            assets: [],
+            checkedAt: Date.now(),
+            fromCache: true,
+          }
+        );
+        setUpdatePhase('ready-to-restart');
+        setUpdateProgress({
+          phase: 'ready-to-restart',
+          version: pending.targetVersion,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          percent: 100,
+        });
+        setUpdateCardVisible(true);
+      })
+      .catch(() => {});
+  }, [isDesktopMainWindow]);
+
   // 启动延迟 3s 单次更新检查（仅主窗口/Web 执行，默认关闭，且受 24h 冷却保护）
   useEffect(() => {
     if (isOverlayWindow) return;
@@ -254,12 +444,10 @@ export default function App() {
       settings.autoCheckUpdates,
       settings.githubRepo,
       (res) => {
-        if (res.status === 'update-available') {
-          showToast(`发现新版本 v${res.latestVersion}，可在「关于与更新」中查看`);
-        }
+        handleApplyUpdateResult(res, false);
       }
     );
-  }, [isOverlayWindow, settings.autoCheckUpdates, settings.githubRepo, showToast]);
+  }, [isOverlayWindow, settings.autoCheckUpdates, settings.githubRepo, handleApplyUpdateResult]);
 
   // Web 预览模式首次启动展示轻量托盘就绪提示（桌面端由原生 Win32 右下角非抢焦点卡片承接）
   const startupNoticeShownRef = useRef(false);
@@ -1320,7 +1508,39 @@ export default function App() {
             void captureBridge.hideCurrentWindow();
           }}
           onNotify={showToast}
+          updateResult={updateResult}
+          updatePhase={updatePhase}
+          updateProgress={updateProgress}
+          updateError={updateError}
+          checkingUpdate={checkingUpdate}
+          skippedVersion={skippedUpdateVer}
+          onCheckUpdates={(force) => void handleCheckUpdates(force)}
+          onStartUpdateInstall={() => void handleStartUpdateInstall()}
+          onSkipUpdateVersion={handleSkipUpdateVersion}
+          onRestartToApplyUpdate={() => void handleRestartToApplyUpdate()}
         />
+
+        {settingsModal.tab !== 'about' && (
+          <UpdateNotificationCard
+            visible={updateCardVisible}
+            result={updateResult}
+            phase={updatePhase}
+            progress={updateProgress}
+            errorMessage={updateError}
+            onStartDownload={() => void handleStartUpdateInstall()}
+            onSkipVersion={() => {
+              if (updateResult) {
+                handleSkipUpdateVersion(updateResult.latestVersion);
+              }
+            }}
+            onRestartNow={() => void handleRestartToApplyUpdate()}
+            onOpenSettingsAbout={() => {
+              setSettingsModal({ open: true, tab: 'about' });
+              setUpdateCardVisible(false);
+            }}
+            onDismiss={() => setUpdateCardVisible(false)}
+          />
+        )}
 
         {toastMessage && (
           <div
@@ -1813,10 +2033,44 @@ export default function App() {
             }
           }}
           onNotify={showToast}
+          updateResult={updateResult}
+          updatePhase={updatePhase}
+          updateProgress={updateProgress}
+          updateError={updateError}
+          checkingUpdate={checkingUpdate}
+          skippedVersion={skippedUpdateVer}
+          onCheckUpdates={(force) => void handleCheckUpdates(force)}
+          onStartUpdateInstall={() => void handleStartUpdateInstall()}
+          onSkipUpdateVersion={handleSkipUpdateVersion}
+          onRestartToApplyUpdate={() => void handleRestartToApplyUpdate()}
         />
       )}
 
-      {/* 8. 轻量无干扰反馈通知 */}
+      {/* 8. 发现新版本 / 后台静默安装进度 / 一键更新并重启浮卡 */}
+      {!isOverlayWindow && (!settingsModal.open || settingsModal.tab !== 'about') && (
+        <UpdateNotificationCard
+          visible={updateCardVisible}
+          elevated={!isDesktopRuntime}
+          result={updateResult}
+          phase={updatePhase}
+          progress={updateProgress}
+          errorMessage={updateError}
+          onStartDownload={() => void handleStartUpdateInstall()}
+          onSkipVersion={() => {
+            if (updateResult) {
+              handleSkipUpdateVersion(updateResult.latestVersion);
+            }
+          }}
+          onRestartNow={() => void handleRestartToApplyUpdate()}
+          onOpenSettingsAbout={() => {
+            setSettingsModal({ open: true, tab: 'about' });
+            setUpdateCardVisible(false);
+          }}
+          onDismiss={() => setUpdateCardVisible(false)}
+        />
+      )}
+
+      {/* 9. 轻量无干扰反馈通知 */}
       {toastMessage && (
         <div
           role="status"
