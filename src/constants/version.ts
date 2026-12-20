@@ -1,5 +1,5 @@
 export const APP_NAME = 'SnapLite';
-export const APP_VERSION = '0.1.9';
+export const APP_VERSION = '0.2.0';
 export const DEFAULT_GITHUB_REPO = 'a8655099449/SnapLite';
 
 /**
