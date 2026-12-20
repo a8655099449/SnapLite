@@ -97,7 +97,7 @@ export const PixelMagnifier: React.FC<PixelMagnifierProps> = ({
     <div
       data-testid="pixel-magnifier"
       style={{ transform: `translate3d(${pos.left}px, ${pos.top}px, 0)` }}
-      className="pointer-events-none fixed left-0 top-0 z-50 w-[156px] overflow-hidden rounded-lg border border-slate-300/80 bg-white/95 text-slate-900 shadow-xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/95 dark:text-slate-100"
+      className="pointer-events-none fixed left-0 top-0 z-50 w-[156px] will-change-transform overflow-hidden rounded-lg border border-slate-300/80 bg-white/95 text-slate-900 shadow-xl dark:border-slate-700/90 dark:bg-slate-900/95 dark:text-slate-100"
     >
       <div className="flex items-center justify-center bg-slate-950 p-2">
         <canvas

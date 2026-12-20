@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   Film,
+  FolderOpen,
   Info,
   Keyboard,
   Pin,
@@ -600,15 +601,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         htmlFor="default-save-dir"
                         className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
                       >
-                        默认保存目录（桌面端落盘路径）
+                        默认保存目录（桌面端截图落盘路径）
                       </label>
-                      <input
-                        id="default-save-dir"
-                        type="text"
-                        value={settings.defaultSaveDir}
-                        onChange={(e) => onUpdateSettings({ defaultSaveDir: e.target.value })}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                      />
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          id="default-save-dir"
+                          type="text"
+                          value={settings.defaultSaveDir}
+                          onChange={(e) => onUpdateSettings({ defaultSaveDir: e.target.value })}
+                          className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const picked = await captureBridge.pickFolder(settings.defaultSaveDir);
+                            if (picked) {
+                              onUpdateSettings({ defaultSaveDir: picked });
+                              onNotify(`已更新截图保存目录：${picked}`);
+                            } else if (!isTauriDesktopRuntime()) {
+                              onNotify('桌面端可弹出系统文件夹选择器更改默认保存目录');
+                            }
+                          }}
+                          className="flex h-[34px] shrink-0 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          <span>选择</span>
+                        </button>
+                      </div>
                     </div>
 
                     <div>
@@ -795,6 +814,73 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </select>
                     </div>
                   </div>
+
+                  <div>
+                    <label
+                      htmlFor="video-save-dir"
+                      className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
+                    >
+                      视频 / 动图默认存放位置（录制完成后自动写入此目录）
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="video-save-dir"
+                        type="text"
+                        value={settings.videoSaveDir}
+                        placeholder={settings.defaultSaveDir}
+                        onChange={(e) => onUpdateSettings({ videoSaveDir: e.target.value })}
+                        className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const picked = await captureBridge.pickFolder(
+                            settings.videoSaveDir || settings.defaultSaveDir
+                          );
+                          if (picked) {
+                            onUpdateSettings({ videoSaveDir: picked });
+                            onNotify(`已更新视频默认存放位置：${picked}`);
+                          } else if (!isTauriDesktopRuntime()) {
+                            onNotify('桌面端可弹出系统文件夹选择器更改视频默认存放位置');
+                          }
+                        }}
+                        className="flex h-[34px] shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5 text-sky-500" />
+                        <span>选择文件夹...</span>
+                      </button>
+                      <button
+                        type="button"
+                        title="在资源管理器中打开"
+                        onClick={() => {
+                          const dir = settings.videoSaveDir.trim() || settings.defaultSaveDir;
+                          void captureBridge.openInFolder(dir).then((opened) => {
+                            if (!opened) {
+                              onNotify(`桌面端将打开目录：${dir}`);
+                            }
+                          });
+                        }}
+                        className="flex h-[34px] shrink-0 items-center justify-center rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                      >
+                        打开目录
+                      </button>
+                    </div>
+                  </div>
+
+                  <label className="flex items-center justify-between py-1 cursor-pointer">
+                    <div>
+                      <div className="text-sm font-medium">默认录制声音（系统声音 + 麦克风混音）</div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        基于 Windows WASAPI 环回与麦克风采集编码为 AAC，也可在录制控制条中随时切换
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.recordSystemAudio}
+                      onChange={(e) => onUpdateSettings({ recordSystemAudio: e.target.checked })}
+                      className="h-4 w-4 rounded accent-sky-600"
+                    />
+                  </label>
                 </section>
 
                 <div className="h-px bg-slate-200 dark:bg-slate-800" />
@@ -996,6 +1082,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               className="flex h-7 w-7 items-center justify-center rounded-md text-slate-500 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-700"
                             >
                               <Copy className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+
+                          {entry.filePath && (
+                            <button
+                              type="button"
+                              aria-label={`打开所在文件夹 ${entry.title}`}
+                              title="打开文件所在位置"
+                              onClick={() => {
+                                void captureBridge.openInFolder(entry.filePath!).then((opened) => {
+                                  if (!opened) {
+                                    onNotify(`桌面端将定位资源管理器至：${entry.filePath}`);
+                                  }
+                                });
+                              }}
+                              className="flex h-7 w-7 items-center justify-center rounded-md text-slate-500 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-700"
+                            >
+                              <FolderOpen className="h-3.5 w-3.5 text-sky-500" />
                             </button>
                           )}
 

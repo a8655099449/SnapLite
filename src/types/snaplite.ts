@@ -40,6 +40,7 @@ export interface StartRecordingOptions {
   recordAudio: boolean;
   outputDir?: string;
   gifScale?: 1 | 0.75 | 0.5;
+  mp4BitratePreset?: 'standard' | 'high' | 'lossless-like';
 }
 
 export interface RecordingResult {
@@ -133,6 +134,7 @@ export interface AppSettings {
   theme: ThemeMode;
   shortcuts: ShortcutConfig;
   defaultSaveDir: string;
+  videoSaveDir: string;
   namingTemplate: string;
   imageFormat: 'png' | 'jpg' | 'webp';
   jpgQuality: number;

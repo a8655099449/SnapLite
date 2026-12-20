@@ -28,6 +28,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     togglePinsVisibility: 'Shift+F3',
   },
   defaultSaveDir: 'C:\\Users\\Public\\Pictures\\SnapLite',
+  videoSaveDir: 'C:\\Users\\Public\\Videos\\SnapLite',
   namingTemplate: DEFAULT_NAMING_TEMPLATE,
   imageFormat: 'png',
   jpgQuality: 0.92,
@@ -43,7 +44,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   gifDefaultFps: 15,
   gifDefaultScale: 1,
   recordShowCursor: true,
-  recordSystemAudio: false,
+  recordSystemAudio: true,
   closeToTray: true,
   launchAtLogin: false,
   autoCheckUpdates: false, // 默认关闭后台与启动自动轮询
@@ -55,6 +56,7 @@ export function loadPersistedSettings(): AppSettings {
   return {
     ...DEFAULT_SETTINGS,
     ...saved,
+    videoSaveDir: saved.videoSaveDir ?? DEFAULT_SETTINGS.videoSaveDir,
     shortcuts: {
       ...DEFAULT_SETTINGS.shortcuts,
       ...(saved.shortcuts ?? {}),

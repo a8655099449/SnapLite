@@ -95,6 +95,8 @@ pub struct StartRecordingOptions {
     pub record_audio: bool,
     pub output_dir: Option<String>,
     pub gif_scale: Option<f32>,
+    #[serde(default)]
+    pub mp4_bitrate_preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

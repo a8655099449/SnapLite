@@ -26,7 +26,11 @@ import {
   computeInitialRecordingPillPosition,
   type RecordingLifecyclePhase,
 } from './components/RecordingOverlay';
-import { RecordingResultModal } from './components/RecordingResultModal';
+import {
+  RECORDING_RESULT_TOAST_HEIGHT,
+  RECORDING_RESULT_TOAST_WIDTH,
+  RecordingResultModal,
+} from './components/RecordingResultModal';
 import {
   SettingsModal,
   isShortcutCaptureGuardActive,
@@ -678,34 +682,47 @@ export default function App() {
         });
       }
 
-      const { sessionId } = await captureBridge.startRecording({
-        mode: stateSnapshot.mode,
-        rect: nativeRecordRect,
-        fps: stateSnapshot.fps,
-        showCursor: stateSnapshot.showCursor,
-        recordAudio: stateSnapshot.mode === 'mp4' ? stateSnapshot.recordAudio : false,
-        outputDir: settings.defaultSaveDir,
-        gifScale: stateSnapshot.gifScale,
-      });
-      setRecordingState((prev) =>
-        prev
-          ? {
-              ...prev,
-              phase: 'recording',
-              sessionId,
-              elapsedMs: 0,
-            }
-          : null
-      );
-      if (stateSnapshot.silentHidden && !isDesktopRuntime) {
-        showToast(`已进入静默录制，随时按 ${settings.shortcuts.startRegionRecord} 结束录制`);
+      try {
+        const { sessionId } = await captureBridge.startRecording({
+          mode: stateSnapshot.mode,
+          rect: nativeRecordRect,
+          fps: stateSnapshot.fps,
+          showCursor: stateSnapshot.showCursor,
+          recordAudio: stateSnapshot.mode === 'mp4' ? stateSnapshot.recordAudio : false,
+          outputDir: settings.videoSaveDir.trim() || settings.defaultSaveDir,
+          gifScale: stateSnapshot.gifScale,
+          mp4BitratePreset: settings.mp4BitratePreset,
+        });
+        setRecordingState((prev) =>
+          prev
+            ? {
+                ...prev,
+                phase: 'recording',
+                sessionId,
+                elapsedMs: 0,
+              }
+            : null
+        );
+        if (stateSnapshot.silentHidden && !isDesktopRuntime) {
+          showToast(`已进入静默录制，随时按 ${settings.shortcuts.startRegionRecord} 结束录制`);
+        }
+      } catch (err) {
+        setRecordingState(null);
+        if (isOverlayWindow) {
+          await captureBridge.setOverlayRecordingPillMode({ active: false });
+          await captureBridge.hideCaptureOverlay();
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(`启动录制失败：${msg}`);
       }
     },
     [
       isOverlayWindow,
       isDesktopRuntime,
       computePhysicalRecordingPillRect,
+      settings.videoSaveDir,
       settings.defaultSaveDir,
+      settings.mp4BitratePreset,
       settings.shortcuts.startRegionRecord,
       showToast,
     ]
@@ -771,7 +788,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [recordingState, launchRecordingSession]);
 
-  // 录制中实时刷新极简计时器
+  // 录制中轻量刷新计时器（MM:SS 展示粒度，500ms 刷新减少主线程重绘开销）
   useEffect(() => {
     if (!recordingState || recordingState.phase !== 'recording' || !recordingState.sessionId) {
       return;
@@ -781,10 +798,10 @@ export default function App() {
         if (!prev || prev.phase !== 'recording') return prev;
         return {
           ...prev,
-          elapsedMs: prev.elapsedMs + 250,
+          elapsedMs: prev.elapsedMs + 500,
         };
       });
-    }, 250);
+    }, 500);
     return () => window.clearInterval(tick);
   }, [recordingState?.phase, recordingState?.sessionId]);
 
@@ -797,7 +814,12 @@ export default function App() {
     try {
       const summary = await captureBridge.stopRecording(current.sessionId!);
       if (isOverlayWindow) {
-        await captureBridge.setOverlayRecordingPillMode({ active: false });
+        // 录制完成后直接将覆盖层缩放到右上角轻量完成卡片（2s 自动关闭），不再弹全屏阻塞弹窗
+        await captureBridge.setOverlayResultToastMode({
+          active: true,
+          width: RECORDING_RESULT_TOAST_WIDTH,
+          height: RECORDING_RESULT_TOAST_HEIGHT,
+        });
       }
       const width = summary.width ?? current.rect.width;
       const height = summary.height ?? current.rect.height;
@@ -838,10 +860,16 @@ export default function App() {
         previewUrl: summary.previewUrl ?? '',
         filePath: summary.filePath,
       });
+    } catch (err) {
+      if (isOverlayWindow) {
+        await captureBridge.hideCaptureOverlay();
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(`保存录制失败：${msg}`);
     } finally {
       stoppingRecordingRef.current = false;
     }
-  }, [recordingState, isOverlayWindow, settings.namingTemplate, appendHistory]);
+  }, [recordingState, isOverlayWindow, settings.namingTemplate, appendHistory, showToast]);
 
   // 监听原生全局录制热键（默认 F2）与托盘左键单击发来的停止录制信号
   const stopRecordingHandlerRef = useRef(handleStopRecording);
@@ -1193,7 +1221,9 @@ export default function App() {
           ref={desktopCanvasRef}
           data-testid="simulated-desktop-canvas"
           className={`fixed inset-0 z-0 h-screen w-screen ${
-            isOverlayWindow && recordingState ? 'opacity-0 pointer-events-none' : ''
+            isOverlayWindow && (recordingState || recordingResult)
+              ? 'opacity-0 pointer-events-none'
+              : ''
           }`}
         />
 
@@ -1448,13 +1478,15 @@ export default function App() {
         />
       )}
 
-      {/* 6. 录制完成轻量结果回放小窗 */}
+      {/* 6. 录制完成右上角轻量提示卡（2s 自动关闭，支持一键打开文件所在位置） */}
       {recordingResult && (
         <RecordingResultModal
           result={recordingResult}
+          isDesktopOverlay={isOverlayWindow}
           onClose={() => {
             setRecordingResult(null);
             if (isOverlayWindow) {
+              void captureBridge.setOverlayResultToastMode({ active: false });
               void captureBridge.hideCaptureOverlay();
             }
           }}

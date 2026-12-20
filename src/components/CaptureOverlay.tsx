@@ -134,6 +134,20 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
 
   const annotationCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const textInputRef = useRef<HTMLInputElement | null>(null);
+  const cursorRafRef = useRef<number | null>(null);
+  const pendingCursorRef = useRef<{ x: number; y: number } | null>(null);
+  const interactionRef = useRef<InteractionState>({ kind: 'idle' });
+  const selectionRef = useRef<CaptureRect | null>(null);
+  interactionRef.current = interaction;
+  selectionRef.current = selection;
+
+  useEffect(() => {
+    return () => {
+      if (cursorRafRef.current !== null) {
+        window.cancelAnimationFrame(cursorRafRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const onResize = () => {
@@ -158,9 +172,18 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     [sourceCanvas]
   );
 
+  const magnifierVisible =
+    settings.showMagnifier &&
+    (interaction.kind === 'idle' ||
+      interaction.kind === 'creating' ||
+      interaction.kind === 'resizing') &&
+    (!selection || interaction.kind !== 'idle');
+
+  // 仅在放大镜显示时实时读取光标处像素色值，避免拖拽/标注期间频繁触发 getImageData 回读
   useEffect(() => {
+    if (!magnifierVisible) return;
     sampleColorAt(cursor.x, cursor.y);
-  }, [cursor.x, cursor.y, sampleColorAt]);
+  }, [cursor.x, cursor.y, magnifierVisible, sampleColorAt]);
 
   // 自动窗口吸附探测（尚未确认选区时）
   const snappedWindow = useMemo(() => {
@@ -172,16 +195,21 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
 
   const highlightedRect: CaptureRect | null = selection ?? snappedWindow?.rect ?? null;
 
-  // 绘制选区内实时矢量标注（二次编辑某条文字期间暂时隐藏画布上的原文字，避免重影）
+  // 绘制选区内实时矢量标注（尺寸未变时跳过 canvas.width 重置，避免每帧重建 GPU 纹理）
   useEffect(() => {
     const canvas = annotationCanvasRef.current;
     if (!canvas || !selection) return;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.max(1, Math.round(selection.width * dpr));
-    canvas.height = Math.max(1, Math.round(selection.height * dpr));
+    const targetW = Math.max(1, Math.round(selection.width * dpr));
+    const targetH = Math.max(1, Math.round(selection.height * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.save();
     ctx.scale(dpr, dpr);
@@ -589,91 +617,120 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   };
 
   const handleRootMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    const cx = e.clientX;
-    const cy = e.clientY;
-    setCursor({ x: cx, y: cy });
+    // 使用 requestAnimationFrame 节流高频鼠标事件（避免高回报率鼠标在 1000Hz 下击穿 React 渲染）
+    pendingCursorRef.current = { x: e.clientX, y: e.clientY };
+    if (cursorRafRef.current !== null) return;
 
-    if (interaction.kind === 'creating') {
-      const dist = Math.hypot(cx - interaction.startX, cy - interaction.startY);
-      if (dist >= 4) {
-        const raw = normalizeRect(interaction.startX, interaction.startY, cx, cy);
-        setSelection(clampRectToViewport(raw, viewport, 12));
-      }
-      return;
-    }
+    cursorRafRef.current = window.requestAnimationFrame(() => {
+      cursorRafRef.current = null;
+      const pt = pendingCursorRef.current;
+      if (!pt) return;
+      const cx = pt.x;
+      const cy = pt.y;
+      const curInteraction = interactionRef.current;
+      const curSelection = selectionRef.current;
 
-    if (interaction.kind === 'moving') {
-      const dx = cx - interaction.startX;
-      const dy = cy - interaction.startY;
-      setSelection(
-        clampRectToViewport(
-          {
-            ...interaction.initialRect,
-            x: interaction.initialRect.x + dx,
-            y: interaction.initialRect.y + dy,
-          },
-          viewport,
-          12
-        )
-      );
-      return;
-    }
+      setCursor({ x: cx, y: cy });
 
-    if (interaction.kind === 'moving-annotation' && selection) {
-      const dx = cx - interaction.startX;
-      const dy = cy - interaction.startY;
-      if (!interaction.moved && Math.hypot(dx, dy) < 3) {
+      if (curInteraction.kind === 'creating') {
+        const dist = Math.hypot(cx - curInteraction.startX, cy - curInteraction.startY);
+        if (dist >= 4) {
+          const raw = normalizeRect(curInteraction.startX, curInteraction.startY, cx, cy);
+          setSelection(clampRectToViewport(raw, viewport, 12));
+        }
         return;
       }
-      const nextX = Math.max(2, Math.min(selection.width - 24, Math.round(interaction.origStart.x + dx)));
-      const nextY = Math.max(2, Math.min(selection.height - 18, Math.round(interaction.origStart.y + dy)));
-      setAnnotations((prev) =>
-        prev.map((a) =>
-          a.id === interaction.id
-            ? {
-                ...a,
-                start: { x: nextX, y: nextY },
-                end: { x: nextX, y: nextY },
-              }
-            : a
-        )
-      );
-      if (!interaction.moved) {
-        setInteraction({ ...interaction, moved: true });
+
+      if (curInteraction.kind === 'moving') {
+        const dx = cx - curInteraction.startX;
+        const dy = cy - curInteraction.startY;
+        setSelection(
+          clampRectToViewport(
+            {
+              ...curInteraction.initialRect,
+              x: curInteraction.initialRect.x + dx,
+              y: curInteraction.initialRect.y + dy,
+            },
+            viewport,
+            12
+          )
+        );
+        return;
       }
-      return;
-    }
 
-    if (interaction.kind === 'resizing') {
-      const dx = cx - interaction.startX;
-      const dy = cy - interaction.startY;
-      setSelection(
-        resizeRectByHandle(interaction.initialRect, interaction.handle, dx, dy, viewport, 16)
-      );
-      return;
-    }
+      if (curInteraction.kind === 'moving-annotation' && curSelection) {
+        const dx = cx - curInteraction.startX;
+        const dy = cy - curInteraction.startY;
+        if (!curInteraction.moved && Math.hypot(dx, dy) < 3) {
+          return;
+        }
+        const nextX = Math.max(
+          2,
+          Math.min(curSelection.width - 24, Math.round(curInteraction.origStart.x + dx))
+        );
+        const nextY = Math.max(
+          2,
+          Math.min(curSelection.height - 18, Math.round(curInteraction.origStart.y + dy))
+        );
+        setAnnotations((prev) =>
+          prev.map((a) =>
+            a.id === curInteraction.id
+              ? {
+                  ...a,
+                  start: { x: nextX, y: nextY },
+                  end: { x: nextX, y: nextY },
+                }
+              : a
+          )
+        );
+        if (!curInteraction.moved) {
+          setInteraction({ ...curInteraction, moved: true });
+        }
+        return;
+      }
 
-    if (interaction.kind === 'annotating' && selection) {
-      const localX = Math.max(0, Math.min(selection.width, cx - selection.x));
-      const localY = Math.max(0, Math.min(selection.height, cy - selection.y));
-      setInteraction((prev) => {
-        if (prev.kind !== 'annotating') return prev;
-        const nextPoints = prev.draft.points
-          ? [...prev.draft.points, { x: localX, y: localY }]
-          : undefined;
-        return {
-          kind: 'annotating',
-          draft: {
-            ...prev.draft,
-            end: { x: localX, y: localY },
-            points: nextPoints,
-          },
-        };
-      });
-    }
+      if (curInteraction.kind === 'resizing') {
+        const dx = cx - curInteraction.startX;
+        const dy = cy - curInteraction.startY;
+        setSelection(
+          resizeRectByHandle(
+            curInteraction.initialRect,
+            curInteraction.handle,
+            dx,
+            dy,
+            viewport,
+            16
+          )
+        );
+        return;
+      }
+
+      if (curInteraction.kind === 'annotating' && curSelection) {
+        const localX = Math.max(0, Math.min(curSelection.width, cx - curSelection.x));
+        const localY = Math.max(0, Math.min(curSelection.height, cy - curSelection.y));
+        setInteraction((prev) => {
+          if (prev.kind !== 'annotating') return prev;
+          const nextPoints = prev.draft.points
+            ? [...prev.draft.points, { x: localX, y: localY }]
+            : undefined;
+          return {
+            kind: 'annotating',
+            draft: {
+              ...prev.draft,
+              end: { x: localX, y: localY },
+              points: nextPoints,
+            },
+          };
+        });
+      }
+    });
   };
 
   const handleRootMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (cursorRafRef.current !== null) {
+      window.cancelAnimationFrame(cursorRafRef.current);
+      cursorRafRef.current = null;
+    }
     if (interaction.kind === 'creating') {
       const dist = Math.hypot(e.clientX - interaction.startX, e.clientY - interaction.startY);
       if (dist < 4) {
@@ -747,12 +804,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     );
   }, [selection, toolbarHasStyleStrip, viewport]);
 
-  const showMagnifier =
-    settings.showMagnifier &&
-    (interaction.kind === 'idle' ||
-      interaction.kind === 'creating' ||
-      interaction.kind === 'resizing') &&
-    (!selection || interaction.kind !== 'idle');
+  const showMagnifier = magnifierVisible;
 
   const toolButtons: Array<{ id: Exclude<AnnotationTool, 'select'>; label: string; icon: React.ReactNode }> = [
     { id: 'rect', label: '矩形标注', icon: <Square className="h-3.5 w-3.5" /> },

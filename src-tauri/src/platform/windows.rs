@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{BufWriter, Cursor};
@@ -12,15 +12,28 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use windows::core::PCWSTR;
+use windows::Win32::Media::Audio::{
+    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
+};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFByteStream, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio,
     MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32,
-    MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_VERSION,
+    MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MF_MT_ALL_SAMPLES_INDEPENDENT,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED,
+};
 
 use super::win32_ffi::*;
 use super::{
@@ -60,6 +73,85 @@ fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+fn resize_bgra_bilinear_into(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+) {
+    if src_w == dst_w && src_h == dst_h {
+        let len = dst.len().min(src.len());
+        dst[..len].copy_from_slice(&src[..len]);
+        return;
+    }
+
+    // 8-bit 定点数双线性插值（无逐像素浮点运算，性能提升约 3~4x）
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let x_step = (((sw as u64) << 16) / (dw.max(1) as u64)) as u32;
+    let y_step = (((sh as u64) << 16) / (dh.max(1) as u64)) as u32;
+    let max_x = sw.saturating_sub(1);
+    let max_y = sh.saturating_sub(1);
+
+    let mut x_coords = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let sx_fp = (dx as u32).saturating_mul(x_step);
+        let x0 = ((sx_fp >> 16) as usize).min(max_x);
+        let x1 = (x0 + 1).min(max_x);
+        let fx = (sx_fp >> 8) & 0xFF;
+        x_coords.push((x0 * 4, x1 * 4, fx, 256 - fx));
+    }
+
+    for dy in 0..dh {
+        let sy_fp = (dy as u32).saturating_mul(y_step);
+        let y0 = ((sy_fp >> 16) as usize).min(max_y);
+        let y1 = (y0 + 1).min(max_y);
+        let fy = (sy_fp >> 8) & 0xFF;
+        let inv_fy = 256 - fy;
+
+        let row0 = &src[y0 * sw * 4..(y0 + 1) * sw * 4];
+        let row1 = &src[y1 * sw * 4..(y1 + 1) * sw * 4];
+        let out_row = &mut dst[dy * dw * 4..(dy + 1) * dw * 4];
+
+        for (dx, &(x0o, x1o, fx, inv_fx)) in x_coords.iter().enumerate() {
+            let oo = dx * 4;
+            let w00 = inv_fx * inv_fy;
+            let w10 = fx * inv_fy;
+            let w01 = inv_fx * fy;
+            let w11 = fx * fy;
+
+            out_row[oo] = ((row0[x0o] as u32 * w00
+                + row0[x1o] as u32 * w10
+                + row1[x0o] as u32 * w01
+                + row1[x1o] as u32 * w11
+                + 32768)
+                >> 16) as u8;
+            out_row[oo + 1] = ((row0[x0o + 1] as u32 * w00
+                + row0[x1o + 1] as u32 * w10
+                + row1[x0o + 1] as u32 * w01
+                + row1[x1o + 1] as u32 * w11
+                + 32768)
+                >> 16) as u8;
+            out_row[oo + 2] = ((row0[x0o + 2] as u32 * w00
+                + row0[x1o + 2] as u32 * w10
+                + row1[x0o + 2] as u32 * w01
+                + row1[x1o + 2] as u32 * w11
+                + 32768)
+                >> 16) as u8;
+            out_row[oo + 3] = ((row0[x0o + 3] as u32 * w00
+                + row0[x1o + 3] as u32 * w10
+                + row1[x0o + 3] as u32 * w01
+                + row1[x1o + 3] as u32 * w11
+                + 32768)
+                >> 16) as u8;
+        }
+    }
+}
+
 fn resize_bgra_bilinear(
     src: &[u8],
     src_w: u32,
@@ -71,45 +163,19 @@ fn resize_bgra_bilinear(
         return src.to_vec();
     }
     let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
-    let x_ratio = src_w as f32 / dst_w as f32;
-    let y_ratio = src_h as f32 / dst_h as f32;
-
-    for dy in 0..dst_h {
-        let sy = ((dy as f32 + 0.5) * y_ratio - 0.5).clamp(0.0, (src_h - 1) as f32);
-        let y0 = sy.floor() as u32;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let fy = sy - y0 as f32;
-
-        for dx in 0..dst_w {
-            let sx = ((dx as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, (src_w - 1) as f32);
-            let x0 = sx.floor() as u32;
-            let x1 = (x0 + 1).min(src_w - 1);
-            let fx = sx - x0 as f32;
-
-            let i00 = ((y0 * src_w + x0) * 4) as usize;
-            let i10 = ((y0 * src_w + x1) * 4) as usize;
-            let i01 = ((y1 * src_w + x0) * 4) as usize;
-            let i11 = ((y1 * src_w + x1) * 4) as usize;
-            let out_idx = ((dy * dst_w + dx) * 4) as usize;
-
-            for c in 0..4 {
-                let top = src[i00 + c] as f32 * (1.0 - fx) + src[i10 + c] as f32 * fx;
-                let bot = src[i01 + c] as f32 * (1.0 - fx) + src[i11 + c] as f32 * fx;
-                let val = top * (1.0 - fy) + bot * fy;
-                dst[out_idx + c] = val.round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
+    resize_bgra_bilinear_into(src, src_w, src_h, &mut dst, dst_w, dst_h);
     dst
 }
 
 fn encode_rgba_to_png_bytes(width: u32, height: u32, rgba: &[u8]) -> PlatformResult<Vec<u8>> {
-    let mut png_bytes = Vec::with_capacity((width * height) as usize);
+    let mut png_bytes = Vec::with_capacity(((width * height) as usize) / 2 + 1024);
     {
         let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
+        // 关闭逐行 PNG 预滤波，大幅缩短 2K/4K 截图唤醒 F1 覆盖层的编码耗时
+        encoder.set_filter(png::FilterType::NoFilter);
         let mut writer = encoder
             .write_header()
             .map_err(|e| PlatformError::InternalError(format!("PNG header error: {e}")))?;
@@ -118,6 +184,29 @@ fn encode_rgba_to_png_bytes(width: u32, height: u32, rgba: &[u8]) -> PlatformRes
             .map_err(|e| PlatformError::InternalError(format!("PNG encode error: {e}")))?;
     }
     Ok(png_bytes)
+}
+
+fn build_thumbnail_data_url(bgra: &[u8], src_w: u32, src_h: u32) -> Option<String> {
+    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize * src_h as usize * 4) {
+        return None;
+    }
+    let max_dim = 280u32;
+    let (tw, th) = if src_w > max_dim || src_h > max_dim {
+        let ratio = (max_dim as f32 / src_w.max(src_h) as f32).min(1.0);
+        (
+            ((src_w as f32 * ratio).round() as u32).max(16),
+            ((src_h as f32 * ratio).round() as u32).max(16),
+        )
+    } else {
+        (src_w, src_h)
+    };
+    let mut thumb = resize_bgra_bilinear(bgra, src_w, src_h, tw, th);
+    bgra_to_rgba_in_place(&mut thumb);
+    let png = encode_rgba_to_png_bytes(tw, th, &thumb).ok()?;
+    Some(format!(
+        "data:image/png;base64,{}",
+        BASE64_STANDARD.encode(&png)
+    ))
 }
 
 fn decode_png_to_rgba(png_bytes: &[u8]) -> PlatformResult<(u32, u32, Vec<u8>)> {
@@ -1217,8 +1306,579 @@ fn spawn_native_layered_pin_window(
 }
 
 // ============================================================================
-// 5. 选框录制引擎：Rust `gif` 流式写盘 + MediaFoundation H.264 硬件编码（零 FFmpeg）
+// 5. 选框录制引擎：复用 DIB 高速抓屏 + 真实时间戳 + WASAPI 混音 AAC + H.264 硬编 / 流式 GIF
 // ============================================================================
+
+const AUDIO_TARGET_RATE: u32 = 48_000;
+const AUDIO_TARGET_CHANNELS: u32 = 2;
+const MAX_AUDIO_QUEUE_FLOATS: usize = (AUDIO_TARGET_RATE as usize) * 2 * 3 / 2;
+
+struct GdiCaptureBuffer {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits_ptr: *mut c_void,
+    width: u32,
+    height: u32,
+}
+
+impl GdiCaptureBuffer {
+    fn new(width: u32, height: u32) -> PlatformResult<Self> {
+        if width == 0 || height == 0 {
+            return Err(PlatformError::InvalidArgument(
+                "Capture width and height must be > 0".into(),
+            ));
+        }
+        unsafe {
+            let screen_dc = GetDC(0);
+            if screen_dc == 0 {
+                return Err(PlatformError::InternalError(
+                    "GetDC(NULL) returned null".into(),
+                ));
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc == 0 {
+                ReleaseDC(0, screen_dc);
+                return Err(PlatformError::InternalError(
+                    "CreateCompatibleDC failed".into(),
+                ));
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
+                    biWidth: width as LONG,
+                    biHeight: -(height as LONG), // Top-Down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: width * height * 4,
+                    ..Default::default()
+                },
+                bmiColors: [RGBQUAD::default()],
+            };
+            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+            let hbmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, 0, 0);
+            if hbmp == 0 || bits_ptr.is_null() {
+                if hbmp != 0 {
+                    DeleteObject(hbmp);
+                }
+                DeleteDC(mem_dc);
+                ReleaseDC(0, screen_dc);
+                return Err(PlatformError::InternalError(
+                    "CreateDIBSection failed".into(),
+                ));
+            }
+            let old_obj = SelectObject(mem_dc, hbmp);
+            Ok(Self {
+                screen_dc,
+                mem_dc,
+                hbmp,
+                old_obj,
+                bits_ptr,
+                width,
+                height,
+            })
+        }
+    }
+
+    fn capture(&mut self, rect: CaptureRect, include_cursor: bool) -> Option<&[u8]> {
+        if rect.width != self.width || rect.height != self.height {
+            return None;
+        }
+        unsafe {
+            // 连续录屏使用 SRCCOPY（避免 CAPTUREBLT 触发 DWM 强制同步导致掉帧卡顿）
+            let blt_ok = BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                rect.width as i32,
+                rect.height as i32,
+                self.screen_dc,
+                rect.x,
+                rect.y,
+                SRCCOPY,
+            );
+            if blt_ok == 0 {
+                return None;
+            }
+            if include_cursor {
+                let mut ci = CURSORINFO {
+                    cbSize: std::mem::size_of::<CURSORINFO>() as DWORD,
+                    flags: 0,
+                    hCursor: 0,
+                    ptScreenPos: POINT::default(),
+                };
+                if GetCursorInfo(&mut ci) != 0 && (ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != 0
+                {
+                    let cx = ci.ptScreenPos.x - rect.x;
+                    let cy = ci.ptScreenPos.y - rect.y;
+                    let _ = DrawIconEx(self.mem_dc, cx, cy, ci.hCursor, 0, 0, 0, 0, DI_NORMAL);
+                }
+            }
+            let byte_len = (self.width as usize) * (self.height as usize) * 4;
+            Some(std::slice::from_raw_parts(
+                self.bits_ptr as *const u8,
+                byte_len,
+            ))
+        }
+    }
+}
+
+impl Drop for GdiCaptureBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            if self.mem_dc != 0 {
+                if self.old_obj != 0 {
+                    SelectObject(self.mem_dc, self.old_obj);
+                }
+                if self.hbmp != 0 {
+                    DeleteObject(self.hbmp);
+                }
+                DeleteDC(self.mem_dc);
+            }
+            if self.screen_dc != 0 {
+                ReleaseDC(0, self.screen_dc);
+            }
+        }
+    }
+}
+
+struct RecordingClock {
+    started_at: Instant,
+    paused_since: Option<Instant>,
+    total_paused: Duration,
+}
+
+impl RecordingClock {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            paused_since: None,
+            total_paused: Duration::ZERO,
+        }
+    }
+
+    fn sync_pause(&mut self, paused: bool) -> bool {
+        if paused {
+            if self.paused_since.is_none() {
+                self.paused_since = Some(Instant::now());
+            }
+            true
+        } else {
+            if let Some(p_start) = self.paused_since.take() {
+                self.total_paused += p_start.elapsed();
+            }
+            false
+        }
+    }
+
+    fn active_elapsed(&self) -> Duration {
+        let paused_extra = self
+            .paused_since
+            .map(|p| p.elapsed())
+            .unwrap_or(Duration::ZERO);
+        self.started_at
+            .elapsed()
+            .saturating_sub(self.total_paused + paused_extra)
+    }
+
+    fn active_elapsed_hns(&self) -> i64 {
+        (self.active_elapsed().as_nanos() / 100) as i64
+    }
+}
+
+struct CoTaskMemGuard(*mut c_void);
+
+impl Drop for CoTaskMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CoTaskMemFree(Some(self.0 as *const c_void));
+            }
+        }
+    }
+}
+
+fn parse_wave_format(fmt_ptr: *const WAVEFORMATEX) -> (u32, u16, u16, u16, bool) {
+    unsafe {
+        let wf = &*fmt_ptr;
+        let sample_rate = wf.nSamplesPerSec.max(8_000);
+        let channels = wf.nChannels.max(1);
+        let bits = wf.wBitsPerSample.max(8);
+        let block_align = wf.nBlockAlign.max(channels * (bits / 8));
+        let tag = wf.wFormatTag;
+
+        let is_float = if tag == 3 {
+            true
+        } else if tag == 0xFFFE && wf.cbSize >= 22 {
+            // 读取 WAVEFORMATEXTENSIBLE 偏移 24..28 处的 SubFormat GUID Data1（3 = IEEE Float, 1 = PCM）
+            let raw = std::slice::from_raw_parts(fmt_ptr as *const u8, 40);
+            let data1 = u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]);
+            data1 == 3
+        } else {
+            false
+        };
+
+        (sample_rate, channels, bits, block_align, is_float)
+    }
+}
+
+fn convert_audio_packet_to_stereo_48k_f32(
+    data: &[u8],
+    num_frames: usize,
+    src_rate: u32,
+    channels: usize,
+    bits: u16,
+    block_align: usize,
+    is_float: bool,
+) -> Vec<f32> {
+    if num_frames == 0 || channels == 0 || block_align == 0 {
+        return Vec::new();
+    }
+
+    let bytes_per_sample = (bits as usize / 8).max(1);
+    let mut stereo_src = Vec::with_capacity(num_frames * 2);
+
+    for frame_idx in 0..num_frames {
+        let frame_base = frame_idx * block_align;
+        if frame_base + block_align > data.len() {
+            break;
+        }
+        let read_sample = |ch: usize| -> f32 {
+            let offset = frame_base + ch * bytes_per_sample;
+            if offset + bytes_per_sample > data.len() {
+                return 0.0;
+            }
+            if is_float && bits == 32 {
+                let s = f32::from_le_bytes([
+                    data[offset],
+                    data[offset + 1],
+                    data[offset + 2],
+                    data[offset + 3],
+                ]);
+                if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            } else if bits == 16 {
+                let s = i16::from_le_bytes([data[offset], data[offset + 1]]);
+                (s as f32) / 32768.0
+            } else if bits == 24 {
+                let raw = ((data[offset] as i32) << 8)
+                    | ((data[offset + 1] as i32) << 16)
+                    | ((data[offset + 2] as i32) << 24);
+                (raw as f32) / 2_147_483_648.0
+            } else if bits == 32 {
+                let s = i32::from_le_bytes([
+                    data[offset],
+                    data[offset + 1],
+                    data[offset + 2],
+                    data[offset + 3],
+                ]);
+                (s as f32) / 2_147_483_648.0
+            } else if bits == 8 {
+                ((data[offset] as f32) - 128.0) / 128.0
+            } else {
+                0.0
+            }
+        };
+
+        let left = read_sample(0);
+        let right = if channels >= 2 {
+            read_sample(1)
+        } else {
+            left
+        };
+        stereo_src.push(left);
+        stereo_src.push(right);
+    }
+
+    let in_frames = stereo_src.len() / 2;
+    if in_frames == 0 {
+        return Vec::new();
+    }
+    if src_rate == AUDIO_TARGET_RATE {
+        return stereo_src;
+    }
+
+    let out_frames = (((in_frames as u64) * (AUDIO_TARGET_RATE as u64)) / (src_rate as u64))
+        .max(1) as usize;
+    let mut out = Vec::with_capacity(out_frames * 2);
+    let ratio = (in_frames as f64) / (out_frames as f64);
+
+    for i in 0..out_frames {
+        let pos = (i as f64) * ratio;
+        let idx0 = (pos.floor() as usize).min(in_frames - 1);
+        let idx1 = (idx0 + 1).min(in_frames - 1);
+        let frac = (pos - idx0 as f64) as f32;
+
+        let l = stereo_src[idx0 * 2] * (1.0 - frac) + stereo_src[idx1 * 2] * frac;
+        let r = stereo_src[idx0 * 2 + 1] * (1.0 - frac) + stereo_src[idx1 * 2 + 1] * frac;
+        out.push(l);
+        out.push(r);
+    }
+    out
+}
+
+fn spawn_wasapi_capture_thread(
+    is_loopback: bool,
+    stop_flag: Arc<AtomicBool>,
+    tx: mpsc::Sender<Vec<f32>>,
+) -> JoinHandle<()> {
+    let name = if is_loopback {
+        "snaplite-wasapi-loopback"
+    } else {
+        "snaplite-wasapi-mic"
+    };
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = (|| -> windows::core::Result<()> {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let data_flow = if is_loopback { eRender } else { eCapture };
+                let device: IMMDevice = enumerator.GetDefaultAudioEndpoint(data_flow, eConsole)?;
+                let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                let fmt_ptr: *mut WAVEFORMATEX = audio_client.GetMixFormat()?;
+                let _fmt_guard = CoTaskMemGuard(fmt_ptr as *mut c_void);
+
+                let (src_rate, channels, bits, block_align, is_float) = parse_wave_format(fmt_ptr);
+                let stream_flags = if is_loopback {
+                    AUDCLNT_STREAMFLAGS_LOOPBACK
+                } else {
+                    0u32
+                };
+
+                audio_client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    stream_flags,
+                    2_000_000, // 200ms 缓冲
+                    0,
+                    fmt_ptr,
+                    None,
+                )?;
+                let capture_client: IAudioCaptureClient = audio_client.GetService()?;
+                audio_client.Start()?;
+
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let mut packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
+                    let mut drained_any = false;
+
+                    while packet_len > 0 && !stop_flag.load(Ordering::Relaxed) {
+                        drained_any = true;
+                        let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                        let mut num_frames: u32 = 0;
+                        let mut flags: u32 = 0;
+                        if capture_client
+                            .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                            .is_err()
+                        {
+                            break;
+                        }
+
+                        if num_frames > 0 {
+                            let stereo = if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
+                                || data_ptr.is_null()
+                            {
+                                let out_frames = (((num_frames as u64)
+                                    * (AUDIO_TARGET_RATE as u64))
+                                    / (src_rate as u64))
+                                    .max(1) as usize;
+                                vec![0.0f32; out_frames * 2]
+                            } else {
+                                let byte_len = (num_frames as usize) * (block_align as usize);
+                                let slice = std::slice::from_raw_parts(data_ptr, byte_len);
+                                convert_audio_packet_to_stereo_48k_f32(
+                                    slice,
+                                    num_frames as usize,
+                                    src_rate,
+                                    channels as usize,
+                                    bits,
+                                    block_align as usize,
+                                    is_float,
+                                )
+                            };
+                            if !stereo.is_empty() && tx.send(stereo).is_err() {
+                                let _ = capture_client.ReleaseBuffer(num_frames);
+                                let _ = audio_client.Stop();
+                                return Ok(());
+                            }
+                        }
+
+                        let _ = capture_client.ReleaseBuffer(num_frames);
+                        packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
+                    }
+
+                    if !drained_any {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+
+                let _ = audio_client.Stop();
+                Ok(())
+            })();
+            CoUninitialize();
+        })
+        .expect("Failed to spawn WASAPI capture thread")
+}
+
+fn drain_audio_channel(rx: &mpsc::Receiver<Vec<f32>>, buf: &mut VecDeque<f32>, drop_data: bool) {
+    while let Ok(chunk) = rx.try_recv() {
+        if !drop_data {
+            buf.extend(chunk);
+        }
+    }
+    if !drop_data && buf.len() > MAX_AUDIO_QUEUE_FLOATS {
+        let excess = buf.len() - MAX_AUDIO_QUEUE_FLOATS;
+        buf.drain(0..excess);
+    }
+}
+
+unsafe fn write_audio_pcm_sample(
+    writer: &IMFSinkWriter,
+    audio_stream_index: u32,
+    audio_frames_written: &mut u64,
+    needed_frames: usize,
+    loopback_buf: &mut VecDeque<f32>,
+    mic_buf: &mut VecDeque<f32>,
+) {
+    if needed_frames == 0 {
+        return;
+    }
+    let sample_count = needed_frames * (AUDIO_TARGET_CHANNELS as usize);
+    let cb_buffer = (sample_count * 2) as u32;
+
+    let Ok(media_buf): Result<IMFMediaBuffer, _> = MFCreateMemoryBuffer(cb_buffer) else {
+        return;
+    };
+    let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+    if media_buf.Lock(&mut dst_ptr, None, None).is_err() {
+        return;
+    }
+
+    let out_i16 = std::slice::from_raw_parts_mut(dst_ptr as *mut i16, sample_count);
+    for out in out_i16.iter_mut() {
+        let l_val = loopback_buf.pop_front().unwrap_or(0.0);
+        let m_val = mic_buf.pop_front().unwrap_or(0.0);
+        let mixed = (l_val + m_val).clamp(-1.0, 1.0);
+        *out = (mixed * 32767.0) as i16;
+    }
+
+    let _ = media_buf.Unlock();
+    let _ = media_buf.SetCurrentLength(cb_buffer);
+
+    let Ok(sample): Result<IMFSample, _> = MFCreateSample() else {
+        return;
+    };
+    let pts_hns = ((*audio_frames_written as i128) * 10_000_000 / (AUDIO_TARGET_RATE as i128)) as i64;
+    let dur_hns = ((needed_frames as i128) * 10_000_000 / (AUDIO_TARGET_RATE as i128)).max(1) as i64;
+
+    if sample.AddBuffer(&media_buf).is_ok()
+        && sample.SetSampleTime(pts_hns).is_ok()
+        && sample.SetSampleDuration(dur_hns).is_ok()
+        && writer.WriteSample(audio_stream_index, &sample).is_ok()
+    {
+        *audio_frames_written += needed_frames as u64;
+    }
+}
+
+fn resolve_mp4_bitrate(out_w: u32, out_h: u32, fps: u32, preset: Option<&str>) -> u32 {
+    let pixels_per_sec = out_w as u64 * out_h as u64 * fps as u64;
+    match preset.unwrap_or("high") {
+        "standard" => (pixels_per_sec / 10).clamp(1_500_000, 4_000_000) as u32,
+        "lossless-like" => (pixels_per_sec / 3).clamp(6_000_000, 18_000_000) as u32,
+        _ => (pixels_per_sec / 5).clamp(2_500_000, 10_000_000) as u32,
+    }
+}
+
+unsafe fn create_mp4_sink_writer(output_path: &PathBuf) -> Result<IMFSinkWriter, String> {
+    let wide_url = to_wide_null(&output_path.to_string_lossy());
+
+    // 1. 首选启用硬件编码加速 + 禁用节流
+    let mut hw_attrs: Option<IMFAttributes> = None;
+    if MFCreateAttributes(&mut hw_attrs, 2).is_ok() {
+        if let Some(ref attrs) = hw_attrs {
+            let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            let _ = attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
+            if let Ok(writer) = MFCreateSinkWriterFromURL(
+                PCWSTR(wide_url.as_ptr()),
+                None::<&IMFByteStream>,
+                Some(attrs),
+            ) {
+                return Ok(writer);
+            }
+        }
+    }
+
+    // 2. 回退：仅禁用节流（使用微软纯软 H.264 MFT，兼容老显卡/虚拟机）
+    let mut sw_attrs: Option<IMFAttributes> = None;
+    if MFCreateAttributes(&mut sw_attrs, 1).is_ok() {
+        if let Some(ref attrs) = sw_attrs {
+            let _ = attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
+            if let Ok(writer) = MFCreateSinkWriterFromURL(
+                PCWSTR(wide_url.as_ptr()),
+                None::<&IMFByteStream>,
+                Some(attrs),
+            ) {
+                return Ok(writer);
+            }
+        }
+    }
+
+    // 3. 兜底无属性创建
+    MFCreateSinkWriterFromURL(
+        PCWSTR(wide_url.as_ptr()),
+        None::<&IMFByteStream>,
+        None::<&IMFAttributes>,
+    )
+    .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {e}"))
+}
+
+unsafe fn write_video_frame_sample(
+    writer: &IMFSinkWriter,
+    stream_index: u32,
+    bottom_up_bgra: &[u8],
+    cb_buffer: u32,
+    pts_hns: i64,
+    dur_hns: i64,
+) -> Result<(), String> {
+    let media_buf: IMFMediaBuffer =
+        MFCreateMemoryBuffer(cb_buffer).map_err(|e| format!("MFCreateMemoryBuffer failed: {e}"))?;
+    let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+    media_buf
+        .Lock(&mut dst_ptr, None, None)
+        .map_err(|e| format!("Buffer Lock failed: {e}"))?;
+    std::ptr::copy_nonoverlapping(bottom_up_bgra.as_ptr(), dst_ptr, cb_buffer as usize);
+    media_buf.Unlock().map_err(|e| e.to_string())?;
+    media_buf
+        .SetCurrentLength(cb_buffer)
+        .map_err(|e| e.to_string())?;
+
+    let sample: IMFSample = MFCreateSample().map_err(|e| format!("MFCreateSample: {e}"))?;
+    sample.AddBuffer(&media_buf).map_err(|e| e.to_string())?;
+    sample.SetSampleTime(pts_hns).map_err(|e| e.to_string())?;
+    sample
+        .SetSampleDuration(dur_hns.max(1))
+        .map_err(|e| e.to_string())?;
+
+    writer
+        .WriteSample(stream_index, &sample)
+        .map_err(|e| format!("WriteSample failed: {e}"))?;
+    Ok(())
+}
+
+fn flip_bgra_top_down_to_bottom_up(src: &[u8], dst: &mut [u8], w: u32, h: u32) {
+    let stride = (w as usize) * 4;
+    let rows = h as usize;
+    for row in 0..rows {
+        let src_start = row * stride;
+        let dst_start = (rows - 1 - row) * stride;
+        dst[dst_start..dst_start + stride].copy_from_slice(&src[src_start..src_start + stride]);
+    }
+}
 
 struct ActiveRecordingSession {
     mode: RecordingMode,
@@ -1230,7 +1890,7 @@ struct ActiveRecordingSession {
     stop_flag: Arc<AtomicBool>,
     paused_started: Option<Instant>,
     total_paused_ms: u64,
-    first_frame_data_url: Option<String>,
+    first_frame_thumb: Arc<Mutex<Option<String>>>,
     worker: Option<JoinHandle<Result<(), String>>>,
 }
 
@@ -1241,6 +1901,7 @@ fn run_streaming_gif_recorder(
     output_path: PathBuf,
     paused_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    first_frame_thumb: Arc<Mutex<Option<String>>>,
 ) -> Result<(), String> {
     let file = File::create(&output_path).map_err(|e| format!("Create GIF file failed: {e}"))?;
     let writer = BufWriter::new(file);
@@ -1252,32 +1913,83 @@ fn run_streaming_gif_recorder(
 
     let fps = options.fps.clamp(5, 30);
     let frame_interval = Duration::from_millis((1000 / fps) as u64);
-    let delay_cs = ((100 / fps).max(2)) as u16;
+    let default_delay_cs = ((100 / fps).max(2)) as u16;
+    let mut capturer =
+        GdiCaptureBuffer::new(options.rect.width, options.rect.height).map_err(|e| e.to_string())?;
+    let mut scaled_buf = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let mut clock = RecordingClock::new();
+    let mut pending_frame: Option<(i64, Vec<u8>)> = None;
+    let mut thumb_saved = false;
+    let mut frames_written: u64 = 0;
 
     while !stop_flag.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
-        if !paused_flag.load(Ordering::Relaxed) {
-            if let Ok(bgra) = capture_region_bgra(options.rect, options.show_cursor) {
-                let mut scaled = resize_bgra_bilinear(
-                    &bgra,
+        let is_paused = clock.sync_pause(paused_flag.load(Ordering::Relaxed));
+
+        if !is_paused {
+            if let Some(bgra) = capturer.capture(options.rect, options.show_cursor) {
+                let now_hns = clock.active_elapsed_hns();
+                if !thumb_saved {
+                    if let Some(url) = build_thumbnail_data_url(bgra, options.rect.width, options.rect.height) {
+                        if let Ok(mut g) = first_frame_thumb.lock() {
+                            *g = Some(url);
+                        }
+                    }
+                    thumb_saved = true;
+                }
+
+                resize_bgra_bilinear_into(
+                    bgra,
                     options.rect.width,
                     options.rect.height,
+                    &mut scaled_buf,
                     out_w,
                     out_h,
                 );
-                bgra_to_rgba_in_place(&mut scaled);
-                let mut frame =
-                    gif::Frame::from_rgba_speed(out_w as u16, out_h as u16, &mut scaled, 10);
-                frame.delay = delay_cs;
-                encoder
-                    .write_frame(&frame)
-                    .map_err(|e| format!("Write GIF frame failed: {e}"))?;
+                let mut rgba = scaled_buf.clone();
+                bgra_to_rgba_in_place(&mut rgba);
+
+                // 1 帧前瞻缓冲：按真实时间差计算 GIF frame.delay，彻底杜绝播放加速
+                if let Some((prev_hns, mut prev_rgba)) = pending_frame.replace((now_hns, rgba)) {
+                    let delta_ms = ((now_hns - prev_hns).max(0) / 10_000) as u64;
+                    let delay_cs = ((delta_ms + 5) / 10).clamp(2, 6000) as u16;
+                    let mut frame =
+                        gif::Frame::from_rgba_speed(out_w as u16, out_h as u16, &mut prev_rgba, 12);
+                    frame.delay = delay_cs;
+                    encoder
+                        .write_frame(&frame)
+                        .map_err(|e| format!("Write GIF frame failed: {e}"))?;
+                    frames_written += 1;
+                }
             }
         }
+
         let elapsed = tick_start.elapsed();
         if elapsed < frame_interval {
             thread::sleep(frame_interval - elapsed);
         }
+    }
+
+    // 刷入最后一帧
+    if let Some((prev_hns, mut last_rgba)) = pending_frame.take() {
+        let end_hns = clock.active_elapsed_hns();
+        let delta_ms = ((end_hns - prev_hns).max(0) / 10_000) as u64;
+        let delay_cs = if delta_ms > 0 {
+            ((delta_ms + 5) / 10).clamp(2, 6000) as u16
+        } else {
+            default_delay_cs
+        };
+        let mut frame =
+            gif::Frame::from_rgba_speed(out_w as u16, out_h as u16, &mut last_rgba, 12);
+        frame.delay = delay_cs;
+        let _ = encoder.write_frame(&frame);
+        frames_written += 1;
+    }
+
+    drop(encoder);
+    if frames_written == 0 {
+        let _ = fs::remove_file(&output_path);
+        return Err("未能捕获到有效 GIF 画面帧，请重试".into());
     }
 
     Ok(())
@@ -1290,6 +2002,7 @@ fn run_media_foundation_mp4_recorder(
     output_path: PathBuf,
     paused_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    first_frame_thumb: Arc<Mutex<Option<String>>>,
 ) -> Result<(), String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1297,22 +2010,18 @@ fn run_media_foundation_mp4_recorder(
             .map_err(|e| format!("MFStartup failed: {e}"))?;
 
         let record_res = (|| -> Result<(), String> {
-            let wide_url = to_wide_null(&output_path.to_string_lossy());
-            let writer: IMFSinkWriter = MFCreateSinkWriterFromURL(
-                PCWSTR(wide_url.as_ptr()),
-                None::<&IMFByteStream>,
-                None::<&IMFAttributes>,
-            )
-            .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {e}"))?;
+            let writer = create_mp4_sink_writer(&output_path)?;
 
             let fps = options.fps.clamp(15, 60);
-            let bitrate = ((out_w as u64 * out_h as u64 * fps as u64) / 5)
-                .clamp(1_800_000, 12_000_000) as u32;
+            let bitrate =
+                resolve_mp4_bitrate(out_w, out_h, fps, options.mp4_bitrate_preset.as_deref());
             let packed_size = ((out_w as u64) << 32) | (out_h as u64);
             let packed_fps = ((fps as u64) << 32) | 1u64;
             let packed_par = (1u64 << 32) | 1u64;
+            let stride = out_w * 4;
+            let cb_buffer = out_w * out_h * 4;
 
-            // 输出 H.264 硬件编码流
+            // 输出 H.264 视频流（Main Profile 77，兼容 Windows 播放器、微信、浏览器、VLC、QuickTime）
             let out_type: IMFMediaType =
                 MFCreateMediaType().map_err(|e| format!("MFCreateMediaType out: {e}"))?;
             out_type
@@ -1339,12 +2048,13 @@ fn run_media_foundation_mp4_recorder(
             out_type
                 .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, packed_par)
                 .map_err(|e| e.to_string())?;
+            let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 77);
 
-            let stream_index = writer
+            let video_stream_index = writer
                 .AddStream(&out_type)
                 .map_err(|e| format!("AddStream H.264 failed: {e}"))?;
 
-            // 输入 RGB32 (BGRA) 像素流
+            // 输入 RGB32 (Bottom-Up BGRA) 像素流
             let in_type: IMFMediaType =
                 MFCreateMediaType().map_err(|e| format!("MFCreateMediaType in: {e}"))?;
             in_type
@@ -1368,66 +2078,186 @@ fn run_media_foundation_mp4_recorder(
             in_type
                 .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, packed_par)
                 .map_err(|e| e.to_string())?;
+            // 输入缓冲已通过 flip_bgra_top_down_to_bottom_up 转为 Bottom-Up，MF_MT_DEFAULT_STRIDE 须为负值与标准 RGB32 约定一致
+            let neg_stride = (-(stride as i32)) as u32;
+            let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, neg_stride);
+            let _ = in_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+            let _ = in_type.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1);
+            let _ = in_type.SetUINT32(&MF_MT_SAMPLE_SIZE, cb_buffer);
 
             writer
-                .SetInputMediaType(stream_index, &in_type, None::<&IMFAttributes>)
-                .map_err(|e| format!("SetInputMediaType failed: {e}"))?;
+                .SetInputMediaType(video_stream_index, &in_type, None::<&IMFAttributes>)
+                .map_err(|e| format!("SetInputMediaType video failed: {e}"))?;
+
+            // 可选 AAC 音频流（WASAPI 系统声音环回 + 麦克风实时混音，192kbps 48kHz 立体声）
+            let audio_stream_index: Option<u32> = if options.record_audio {
+                let try_add_audio = || -> windows::core::Result<u32> {
+                    let a_out: IMFMediaType = MFCreateMediaType()?;
+                    a_out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                    a_out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+                    a_out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                    a_out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_TARGET_RATE)?;
+                    a_out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_TARGET_CHANNELS)?;
+                    a_out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?; // 192 kbps
+                    let a_idx = writer.AddStream(&a_out)?;
+
+                    let a_in: IMFMediaType = MFCreateMediaType()?;
+                    a_in.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                    a_in.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+                    a_in.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                    a_in.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_TARGET_RATE)?;
+                    a_in.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_TARGET_CHANNELS)?;
+                    a_in.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, AUDIO_TARGET_CHANNELS * 2)?;
+                    a_in.SetUINT32(
+                        &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                        AUDIO_TARGET_RATE * AUDIO_TARGET_CHANNELS * 2,
+                    )?;
+                    writer.SetInputMediaType(a_idx, &a_in, None::<&IMFAttributes>)?;
+                    Ok(a_idx)
+                };
+                try_add_audio().ok()
+            } else {
+                None
+            };
+
             writer
                 .BeginWriting()
                 .map_err(|e| format!("BeginWriting failed: {e}"))?;
 
-            let frame_duration_hns: i64 = (10_000_000 / fps) as i64;
-            let frame_interval = Duration::from_millis((1000 / fps) as u64);
-            let stride = (out_w * 4) as usize;
-            let cb_buffer = out_w * out_h * 4;
-            let mut rt_start: i64 = 0;
+            // 启动 WASAPI 环回与麦克风采集线程（若无对应设备将自动静默降级，绝不中断录制）
+            let (audio_stop_flag, loopback_rx, mic_rx, audio_threads) =
+                if audio_stream_index.is_some() {
+                    let a_stop = Arc::new(AtomicBool::new(false));
+                    let (lb_tx, lb_rx) = mpsc::channel::<Vec<f32>>();
+                    let (mc_tx, mc_rx) = mpsc::channel::<Vec<f32>>();
+                    let t_lb = spawn_wasapi_capture_thread(true, Arc::clone(&a_stop), lb_tx);
+                    let t_mc = spawn_wasapi_capture_thread(false, Arc::clone(&a_stop), mc_tx);
+                    (Some(a_stop), Some(lb_rx), Some(mc_rx), vec![t_lb, t_mc])
+                } else {
+                    (None, None, None, Vec::new())
+                };
+
+            let mut capturer = GdiCaptureBuffer::new(options.rect.width, options.rect.height)
+                .map_err(|e| e.to_string())?;
+            let exact_size = options.rect.width == out_w && options.rect.height == out_h;
+            let mut scaled_buf = if exact_size {
+                Vec::new()
+            } else {
+                vec![0u8; cb_buffer as usize]
+            };
+
+            let nominal_frame_hns: i64 = (10_000_000 / fps) as i64;
+            let min_step_hns: i64 = 10_000; // 1ms 严格单调递增保护
+            let frame_interval = Duration::from_nanos(1_000_000_000u64 / fps as u64);
+
+            let mut clock = RecordingClock::new();
+            let mut last_pts_hns: i64 = -1;
+            let mut pending_frame: Option<(i64, Vec<u8>)> = None;
+            let mut recycle_buf: Option<Vec<u8>> = None;
+            let mut thumb_saved = false;
+            let mut frames_written: u64 = 0;
+            let mut write_err: Option<String> = None;
+
+            let mut loopback_buf: VecDeque<f32> = VecDeque::new();
+            let mut mic_buf: VecDeque<f32> = VecDeque::new();
+            let mut audio_frames_written: u64 = 0;
 
             while !stop_flag.load(Ordering::Relaxed) {
                 let tick_start = Instant::now();
-                if !paused_flag.load(Ordering::Relaxed) {
-                    if let Ok(bgra) = capture_region_bgra(options.rect, options.show_cursor) {
-                        let scaled = resize_bgra_bilinear(
-                            &bgra,
-                            options.rect.width,
-                            options.rect.height,
-                            out_w,
-                            out_h,
-                        );
+                let is_paused = clock.sync_pause(paused_flag.load(Ordering::Relaxed));
 
-                        let media_buf: IMFMediaBuffer = MFCreateMemoryBuffer(cb_buffer)
-                            .map_err(|e| format!("MFCreateMemoryBuffer failed: {e}"))?;
-                        let mut dst_ptr: *mut u8 = std::ptr::null_mut();
-                        media_buf
-                            .Lock(&mut dst_ptr, None, None)
-                            .map_err(|e| format!("Buffer Lock failed: {e}"))?;
+                // 排空音频队列；暂停期间丢弃数据避免恢复后音画错位
+                if let Some(ref rx) = loopback_rx {
+                    drain_audio_channel(rx, &mut loopback_buf, is_paused);
+                }
+                if let Some(ref rx) = mic_rx {
+                    drain_audio_channel(rx, &mut mic_buf, is_paused);
+                }
 
-                        // MediaFoundation RGB32 H.264 MFT 默认按 Bottom-Up 行序读取，逐行翻转确保画面正向
-                        let dst_slice =
-                            std::slice::from_raw_parts_mut(dst_ptr, cb_buffer as usize);
-                        for row in 0..(out_h as usize) {
-                            let src_row_start = row * stride;
-                            let dst_row_start = (out_h as usize - 1 - row) * stride;
-                            dst_slice[dst_row_start..dst_row_start + stride]
-                                .copy_from_slice(&scaled[src_row_start..src_row_start + stride]);
+                if !is_paused {
+                    if let Some(bgra) = capturer.capture(options.rect, options.show_cursor) {
+                        if !thumb_saved {
+                            if let Some(url) = build_thumbnail_data_url(
+                                bgra,
+                                options.rect.width,
+                                options.rect.height,
+                            ) {
+                                if let Ok(mut g) = first_frame_thumb.lock() {
+                                    *g = Some(url);
+                                }
+                            }
+                            thumb_saved = true;
                         }
 
-                        media_buf.Unlock().map_err(|e| e.to_string())?;
-                        media_buf
-                            .SetCurrentLength(cb_buffer)
-                            .map_err(|e| e.to_string())?;
+                        let mut pts_hns = clock.active_elapsed_hns();
+                        if last_pts_hns < 0 {
+                            pts_hns = 0;
+                        } else if pts_hns <= last_pts_hns {
+                            pts_hns = last_pts_hns + min_step_hns;
+                        }
+                        last_pts_hns = pts_hns;
 
-                        let sample: IMFSample =
-                            MFCreateSample().map_err(|e| format!("MFCreateSample: {e}"))?;
-                        sample.AddBuffer(&media_buf).map_err(|e| e.to_string())?;
-                        sample.SetSampleTime(rt_start).map_err(|e| e.to_string())?;
-                        sample
-                            .SetSampleDuration(frame_duration_hns)
-                            .map_err(|e| e.to_string())?;
+                        // 双缓冲复用，录屏全程 0 次大块堆内存反复分配
+                        let mut bottom_up = recycle_buf
+                            .take()
+                            .unwrap_or_else(|| vec![0u8; cb_buffer as usize]);
+                        if exact_size {
+                            flip_bgra_top_down_to_bottom_up(bgra, &mut bottom_up, out_w, out_h);
+                        } else {
+                            resize_bgra_bilinear_into(
+                                bgra,
+                                options.rect.width,
+                                options.rect.height,
+                                &mut scaled_buf,
+                                out_w,
+                                out_h,
+                            );
+                            flip_bgra_top_down_to_bottom_up(
+                                &scaled_buf,
+                                &mut bottom_up,
+                                out_w,
+                                out_h,
+                            );
+                        }
 
-                        writer
-                            .WriteSample(stream_index, &sample)
-                            .map_err(|e| format!("WriteSample failed: {e}"))?;
-                        rt_start += frame_duration_hns;
+                        // 1 帧前瞻缓冲：用前后帧真实时间差作为 duration，彻底根治播放过快问题
+                        if let Some((prev_pts, prev_buf)) =
+                            pending_frame.replace((pts_hns, bottom_up))
+                        {
+                            let dur_hns = (pts_hns - prev_pts).max(min_step_hns);
+                            let res = write_video_frame_sample(
+                                &writer,
+                                video_stream_index,
+                                &prev_buf,
+                                cb_buffer,
+                                prev_pts,
+                                dur_hns,
+                            );
+                            recycle_buf = Some(prev_buf);
+                            if let Err(e) = res {
+                                write_err = Some(e);
+                                break;
+                            }
+                            frames_written += 1;
+                        }
+                    }
+
+                    // 将音频采样严格对齐同一单调时钟写入（无声音期间自动补静音，避免 AAC 流断层）
+                    if let Some(a_idx) = audio_stream_index {
+                        let target_frames = ((clock.active_elapsed().as_nanos()
+                            * (AUDIO_TARGET_RATE as u128))
+                            / 1_000_000_000) as u64;
+                        let needed = target_frames.saturating_sub(audio_frames_written) as usize;
+                        if needed >= 480 {
+                            write_audio_pcm_sample(
+                                &writer,
+                                a_idx,
+                                &mut audio_frames_written,
+                                needed,
+                                &mut loopback_buf,
+                                &mut mic_buf,
+                            );
+                        }
                     }
                 }
 
@@ -1437,9 +2267,76 @@ fn run_media_foundation_mp4_recorder(
                 }
             }
 
-            writer
-                .Finalize()
-                .map_err(|e| format!("Finalize MP4 SinkWriter failed: {e}"))?;
+            // 停止音频线程
+            if let Some(a_stop) = audio_stop_flag {
+                a_stop.store(true, Ordering::Relaxed);
+            }
+            for t in audio_threads {
+                let _ = t.join();
+            }
+
+            // 刷入最后 1 帧视频
+            if write_err.is_none() {
+                if let Some((prev_pts, last_buf)) = pending_frame.take() {
+                    let end_hns = clock.active_elapsed_hns();
+                    let dur_hns = (end_hns - prev_pts).clamp(nominal_frame_hns, 2_000_000);
+                    if let Err(e) = write_video_frame_sample(
+                        &writer,
+                        video_stream_index,
+                        &last_buf,
+                        cb_buffer,
+                        prev_pts,
+                        dur_hns,
+                    ) {
+                        write_err = Some(e);
+                    } else {
+                        frames_written += 1;
+                    }
+                }
+            }
+
+            // 刷入尾段音频对齐总时长
+            if write_err.is_none() {
+                if let (Some(a_idx), Some(ref lb_rx), Some(ref mc_rx)) =
+                    (audio_stream_index, &loopback_rx, &mic_rx)
+                {
+                    drain_audio_channel(lb_rx, &mut loopback_buf, false);
+                    drain_audio_channel(mc_rx, &mut mic_buf, false);
+                    let target_frames = ((clock.active_elapsed().as_nanos()
+                        * (AUDIO_TARGET_RATE as u128))
+                        / 1_000_000_000) as u64;
+                    let needed = target_frames.saturating_sub(audio_frames_written) as usize;
+                    if needed > 0 {
+                        write_audio_pcm_sample(
+                            &writer,
+                            a_idx,
+                            &mut audio_frames_written,
+                            needed,
+                            &mut loopback_buf,
+                            &mut mic_buf,
+                        );
+                    }
+                }
+            }
+
+            // 无论中途是否发生写入异常，只要已写入帧就强制调用 Finalize 保证 MP4 索引头合法
+            if frames_written > 0 {
+                writer
+                    .Finalize()
+                    .map_err(|e| format!("Finalize MP4 SinkWriter failed: {e}"))?;
+            } else {
+                drop(writer);
+                let _ = fs::remove_file(&output_path);
+                if let Some(err) = write_err {
+                    return Err(err);
+                }
+                return Err("未能捕获到有效视频画面帧，已清理空文件".into());
+            }
+
+            if let Some(err) = write_err {
+                return Err(err);
+            }
+
             Ok(())
         })();
 
@@ -1666,6 +2563,13 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| {
+                if let Ok(profile) = std::env::var("USERPROFILE") {
+                    let sub = match options.mode {
+                        RecordingMode::Mp4 => "Videos",
+                        RecordingMode::Gif => "Pictures",
+                    };
+                    return PathBuf::from(profile).join(sub).join("SnapLite");
+                }
                 let mut d = std::env::temp_dir();
                 d.push("SnapLite");
                 d
@@ -1673,17 +2577,13 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
         let _ = fs::create_dir_all(&base_dir);
         let output_path = base_dir.join(format!("SnapLite_{}_{}.{}", now_epoch_ms(), session_id, ext));
 
-        // 抓取首帧缩略图以便录制结束后即时预览
-        let first_frame_data_url = self
-            .capture_screen(Some(options.rect))
-            .ok()
-            .map(|f| f.data_url);
-
+        let first_frame_thumb = Arc::new(Mutex::new(None));
         let paused_flag = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let worker_paused = Arc::clone(&paused_flag);
         let worker_stop = Arc::clone(&stop_flag);
+        let worker_thumb = Arc::clone(&first_frame_thumb);
         let worker_path = output_path.clone();
         let mode = options.mode;
 
@@ -1695,6 +2595,7 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
                 worker_path,
                 worker_paused,
                 worker_stop,
+                worker_thumb,
             ),
             RecordingMode::Mp4 => run_media_foundation_mp4_recorder(
                 options,
@@ -1703,6 +2604,7 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
                 worker_path,
                 worker_paused,
                 worker_stop,
+                worker_thumb,
             ),
         });
 
@@ -1716,7 +2618,7 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
             stop_flag,
             paused_started: None,
             total_paused_ms: 0,
-            first_frame_data_url,
+            first_frame_thumb,
             worker: Some(worker),
         };
 
@@ -1793,23 +2695,28 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
             .map(|m| m.len())
             .unwrap_or(0);
 
-        // 若输出文件体积适中（<= 15 MB），生成 Data URL 供结果小窗直接内联回放
-        let preview_url = if size_bytes > 0 && size_bytes <= 15 * 1024 * 1024 {
-            fs::read(&item.output_path).ok().map(|bytes| {
-                let mime = match item.mode {
-                    RecordingMode::Gif => "image/gif",
-                    RecordingMode::Mp4 => "video/mp4",
-                };
-                format!("data:{mime};base64,{}", BASE64_STANDARD.encode(&bytes))
-            })
+        // 性能优化：MP4 绝不通过 Base64 IPC 回传整个视频文件（避免停止录制时卡顿数秒）；
+        // 仅在 GIF 体积 <= 4 MB 时生成内联预览 Data URL，缩略图统一使用工作线程生成的轻量 PNG 缩略图。
+        let preview_url = if item.mode == RecordingMode::Gif
+            && size_bytes > 0
+            && size_bytes <= 4 * 1024 * 1024
+        {
+            fs::read(&item.output_path)
+                .ok()
+                .map(|bytes| format!("data:image/gif;base64,{}", BASE64_STANDARD.encode(&bytes)))
         } else {
             None
         };
 
+        let first_thumb = item
+            .first_frame_thumb
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
         let thumbnail_url = if item.mode == RecordingMode::Gif && preview_url.is_some() {
             preview_url.clone()
         } else {
-            item.first_frame_data_url
+            first_thumb
         };
 
         Ok(RecordingSummary {

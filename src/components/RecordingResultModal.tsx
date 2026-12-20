@@ -1,17 +1,21 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  CheckCircle2,
   Copy,
-  Download,
   FolderOpen,
   Pin,
-  Trash2,
   X,
 } from 'lucide-react';
 import type { RecordingResult } from '../types/snaplite';
 import { formatBytes, formatDurationMs } from '../utils/naming';
 
+export const RECORDING_RESULT_TOAST_WIDTH = 324;
+export const RECORDING_RESULT_TOAST_HEIGHT = 104;
+export const RECORDING_RESULT_AUTO_CLOSE_MS = 2000;
+
 interface RecordingResultModalProps {
   result: RecordingResult;
+  isDesktopOverlay?: boolean;
   onSaveAs: (result: RecordingResult) => void;
   onCopyPath: (filePath: string) => void;
   onOpenFolder: (filePath: string) => void;
@@ -22,30 +26,78 @@ interface RecordingResultModalProps {
 
 export const RecordingResultModal: React.FC<RecordingResultModalProps> = ({
   result,
-  onSaveAs,
+  isDesktopOverlay = false,
   onCopyPath,
   onOpenFolder,
   onPinResult,
-  onDiscard,
   onClose,
 }) => {
+  const [hovered, setHovered] = useState(false);
+  const [mounted, setMounted] = useState(false);
+
+  // 触发右上角缩放入场动效
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => setMounted(true));
+    return () => window.cancelAnimationFrame(raf);
+  }, []);
+
+  // 2 秒自动关闭（鼠标悬停时暂停倒计时，移开后继续）
+  useEffect(() => {
+    if (hovered) return;
+    const timer = window.setTimeout(() => {
+      onClose();
+    }, RECORDING_RESULT_AUTO_CLOSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [hovered, onClose, result.filePath]);
+
+  const previewImg = result.thumbnailUrl || (result.format === 'gif' ? result.previewUrl : undefined);
+
   return (
     <div
-      role="dialog"
-      aria-label="录制结果预览窗口"
+      role="status"
+      aria-live="polite"
+      aria-label="录制完成通知"
       data-testid="recording-result-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      className={
+        isDesktopOverlay
+          ? 'h-screen w-screen overflow-hidden bg-transparent p-0'
+          : 'fixed right-4 top-4 z-50 w-[324px]'
+      }
     >
-      <div className="w-full max-w-xl overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-2xl dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100">
-        {/* 头部 */}
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-          <div>
-            <h2 className="text-sm font-semibold">
-              {result.format === 'gif' ? 'GIF 动图录制完成' : 'MP4 视频录制完成'}
-            </h2>
-            <div className="mt-0.5 flex items-center gap-1.5 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
+      <div
+        className={`relative flex h-[104px] w-full flex-col justify-between overflow-hidden rounded-xl border border-slate-200/90 bg-white/97 p-3 text-slate-900 shadow-2xl transition-all duration-200 ease-out dark:border-slate-700/90 dark:bg-slate-900/97 dark:text-slate-100 ${
+          mounted ? 'translate-y-0 scale-100 opacity-100' : '-translate-y-1.5 scale-90 opacity-0'
+        }`}
+      >
+        {/* 主体信息行：缩略图 + 标题元数据 + 关闭 */}
+        <div className="flex items-center gap-2.5">
+          <div className="h-11 w-16 shrink-0 overflow-hidden rounded-md border border-slate-200 bg-slate-950 dark:border-slate-700">
+            {previewImg ? (
+              <img
+                src={previewImg}
+                alt="录制缩略图"
+                referrerPolicy="no-referrer"
+                className="h-full w-full object-cover"
+              />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center font-mono text-[10px] font-semibold text-slate-400">
+                {result.format.toUpperCase()}
+              </div>
+            )}
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+              <span className="truncate text-xs font-semibold">
+                {result.format === 'gif' ? 'GIF 动图已保存' : 'MP4 视频已保存'}
+              </span>
+            </div>
+            <div className="mt-0.5 flex items-center gap-1 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
               <span>
-                {result.width} × {result.height}
+                {result.width}×{result.height}
               </span>
               <span aria-hidden="true">·</span>
               <span>{formatDurationMs(result.durationMs)}</span>
@@ -56,97 +108,63 @@ export const RecordingResultModal: React.FC<RecordingResultModalProps> = ({
 
           <button
             type="button"
-            aria-label="关闭录制预览窗口"
+            aria-label="关闭录制完成通知"
             onClick={onClose}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            className="flex h-6 w-6 shrink-0 items-center justify-center self-start rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
           >
-            <X className="h-4 w-4" />
+            <X className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        {/* 媒体即时回放区 */}
-        <div className="flex max-h-[360px] min-h-[200px] items-center justify-center bg-slate-950 p-4">
-          {result.format === 'gif' && result.previewUrl ? (
-            <img
-              src={result.previewUrl}
-              alt="GIF 录制结果回放"
-              referrerPolicy="no-referrer"
-              className="max-h-[320px] max-w-full rounded border border-slate-800 object-contain"
-            />
-          ) : result.previewUrl ? (
-            <video
-              src={result.previewUrl}
-              controls
-              autoPlay
-              loop
-              muted
-              playsInline
-              className="max-h-[320px] max-w-full rounded border border-slate-800 object-contain"
-            />
-          ) : (
-            <div className="text-xs text-slate-400">录制文件已写入：{result.filePath}</div>
+        {/* 底部操作行：打开文件所在位置 + 复制路径 / 贴图 */}
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              onOpenFolder(result.filePath);
+              onClose();
+            }}
+            className="flex h-7 flex-1 items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3 text-xs font-medium whitespace-nowrap text-white transition-colors hover:bg-sky-500"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            <span>打开文件所在位置</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label="复制文件路径"
+            title="复制文件路径"
+            onClick={() => onCopyPath(result.filePath)}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            <Copy className="h-3.5 w-3.5" />
+          </button>
+
+          {result.format === 'gif' && onPinResult && (
+            <button
+              type="button"
+              aria-label="贴到屏幕"
+              title="贴到屏幕"
+              onClick={() => onPinResult(result)}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-sky-600 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:text-sky-400 dark:hover:bg-slate-800"
+            >
+              <Pin className="h-3.5 w-3.5" />
+            </button>
           )}
         </div>
 
-        {/* 文件路径展示条 */}
-        <div className="border-t border-slate-200 bg-slate-50 px-5 py-2.5 dark:border-slate-800 dark:bg-slate-950/60">
-          <div className="flex items-center justify-between gap-3">
-            <code className="truncate text-[11px] text-slate-600 dark:text-slate-400">
-              {result.filePath}
-            </code>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => onCopyPath(result.filePath)}
-                className="flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                <Copy className="h-3.5 w-3.5" />
-                <span>复制路径</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenFolder(result.filePath)}
-                className="flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-                <span>打开所在文件夹</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* 底部操作栏 */}
-        <div className="flex items-center justify-between border-t border-slate-200 px-5 py-3.5 dark:border-slate-800">
-          <button
-            type="button"
-            onClick={() => onDiscard(result)}
-            className="flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            <span>丢弃此录制</span>
-          </button>
-
-          <div className="flex items-center gap-2">
-            {result.format === 'gif' && onPinResult && (
-              <button
-                type="button"
-                onClick={() => onPinResult(result)}
-                className="flex items-center gap-1.5 rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                <Pin className="h-3.5 w-3.5 text-sky-500" />
-                <span>贴到屏幕</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => onSaveAs(result)}
-              className="flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>一键另存为 (.{result.format})</span>
-            </button>
-          </div>
+        {/* 2s 自动关闭进度条（悬停暂停） */}
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-slate-200/70 dark:bg-slate-800">
+          <div
+            className="h-full origin-left bg-sky-500"
+            style={{
+              width: mounted && !hovered ? '0%' : '100%',
+              transition:
+                mounted && !hovered
+                  ? `width ${RECORDING_RESULT_AUTO_CLOSE_MS}ms linear`
+                  : 'none',
+            }}
+          />
         </div>
       </div>
     </div>

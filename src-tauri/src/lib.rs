@@ -1031,29 +1031,119 @@ fn set_overlay_recording_pill_mode(
 }
 
 #[tauri::command]
+async fn pick_folder(
+    app: AppHandle,
+    default_path: Option<String>,
+) -> Result<Option<String>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app.dialog().file();
+        if let Some(dir) = default_path.filter(|s| !s.trim().is_empty()) {
+            let path = PathBuf::from(&dir);
+            if path.exists() {
+                builder = builder.set_directory(path);
+            }
+        }
+        builder.blocking_pick_folder()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(picked.and_then(|fp| fp.into_path().ok()).map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+fn set_overlay_result_toast_mode(
+    app: AppHandle,
+    active: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<(), String> {
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let ui_state = app_ui.state::<AppNativeState>();
+        let Some(overlay) = app_ui.get_webview_window("capture-overlay") else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        if let Ok(raw) = overlay.hwnd() {
+            ui_state.backend.prepare_overlay_window(raw.0 as isize);
+        }
+        let _ = overlay.set_ignore_cursor_events(false);
+
+        if active {
+            let logical_w = width.unwrap_or(324).max(240);
+            let logical_h = height.unwrap_or(104).max(80);
+            if let Ok(Some(monitor)) = overlay.primary_monitor() {
+                let scale = monitor.scale_factor().max(1.0);
+                let phys_w = (logical_w as f64 * scale).round() as u32;
+                let phys_h = (logical_h as f64 * scale).round() as u32;
+                let margin = (16.0 * scale).round() as i32;
+                let mon_pos = monitor.position();
+                let mon_size = monitor.size();
+                let x = mon_pos.x + (mon_size.width as i32) - (phys_w as i32) - margin;
+                let y = mon_pos.y + margin;
+
+                let _ = overlay.set_always_on_top(true);
+                let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+                let _ = overlay.set_size(Size::Physical(PhysicalSize::new(phys_w, phys_h)));
+                let _ = overlay.show();
+            } else {
+                let _ = overlay.set_always_on_top(true);
+                let _ = overlay.show();
+            }
+        } else {
+            let _ = overlay.hide();
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
 fn open_in_folder(file_path: String) -> Result<(), String> {
-    if file_path.trim().is_empty() {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
         return Ok(());
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("explorer")
-            .arg(format!("/select,{file_path}"))
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        use std::os::windows::process::CommandExt;
+        let norm = trimmed.replace('/', "\\");
+        let p = std::path::Path::new(&norm);
+        if p.is_dir() {
+            Command::new("explorer")
+                .raw_arg(format!("\"{norm}\""))
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else if p.exists() {
+            Command::new("explorer")
+                .raw_arg(format!("/select,\"{norm}\""))
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else if let Some(parent) = p.parent() {
+            let parent_str = parent.to_string_lossy().replace('/', "\\");
+            let _ = fs::create_dir_all(parent);
+            Command::new("explorer")
+                .raw_arg(format!("\"{parent_str}\""))
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
     }
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .args(["-R", &file_path])
+            .args(["-R", trimmed])
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        if let Some(parent) = std::path::Path::new(&file_path).parent() {
-            let _ = Command::new("xdg-open").arg(parent).spawn();
-        }
+        let p = std::path::Path::new(trimmed);
+        let target = if p.is_dir() {
+            p
+        } else {
+            p.parent().unwrap_or(p)
+        };
+        let _ = Command::new("xdg-open").arg(target).spawn();
     }
     Ok(())
 }
@@ -1313,6 +1403,7 @@ pub fn run() {
             get_launch_at_login,
             set_launch_at_login,
             save_media_file,
+            pick_folder,
             register_global_shortcuts,
             set_shortcut_recording,
             get_shortcut_registration_status,
@@ -1325,6 +1416,7 @@ pub fn run() {
             hide_main_window,
             set_overlay_click_through,
             set_overlay_recording_pill_mode,
+            set_overlay_result_toast_mode,
             open_in_folder
         ])
         .run(tauri::generate_context!())

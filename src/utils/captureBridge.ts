@@ -803,6 +803,29 @@ export const captureBridge = {
     }
   },
 
+  async setOverlayResultToastMode(params: {
+    active: boolean;
+    width?: number;
+    height?: number;
+  }): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('set_overlay_result_toast_mode', {
+        active: params.active,
+        width: params.width ?? null,
+        height: params.height ?? null,
+      });
+    }
+  },
+
+  async pickFolder(defaultPath?: string): Promise<string | null> {
+    const invoke = getTauriInvoke();
+    if (!invoke) return null;
+    return invoke<string | null>('pick_folder', {
+      defaultPath: defaultPath ?? null,
+    });
+  },
+
   async openInFolder(filePath: string): Promise<boolean> {
     const invoke = getTauriInvoke();
     if (!invoke) return false;

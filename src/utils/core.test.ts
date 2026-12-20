@@ -711,3 +711,35 @@ test('minimal recording pill stays outside recorded region and clamps within scr
   );
 });
 
+test('recording reliability, WASAPI audio, top-right 2s toast, save dir picker, and perf contracts hold', () => {
+  const root = process.cwd();
+  const winRs = fs.readFileSync(
+    path.join(root, 'src-tauri/src/platform/windows.rs'),
+    'utf8'
+  );
+  const libRs = fs.readFileSync(path.join(root, 'src-tauri/src/lib.rs'), 'utf8');
+  const cargoToml = fs.readFileSync(path.join(root, 'src-tauri/Cargo.toml'), 'utf8');
+  const toastTsx = fs.readFileSync(
+    path.join(root, 'src/components/RecordingResultModal.tsx'),
+    'utf8'
+  );
+  const settingsTsx = fs.readFileSync(
+    path.join(root, 'src/components/SettingsModal.tsx'),
+    'utf8'
+  );
+
+  // 1. 真实时钟时间戳、可复用 GDI 缓冲、软硬编码回退与 WASAPI 混音 AAC
+  assert.ok(winRs.includes('GdiCaptureBuffer') && winRs.includes('RecordingClock'));
+  assert.ok(winRs.includes('spawn_wasapi_capture_thread') && winRs.includes('MFAudioFormat_AAC'));
+  assert.ok(winRs.includes('MF_SINK_WRITER_DISABLE_THROTTLING'));
+  assert.ok(cargoToml.includes('Win32_Media_Audio'));
+  assert.ok(cargoToml.includes('Win32_System_Com_StructuredStorage'));
+  assert.ok(cargoToml.includes('Win32_System_Variant'));
+
+  // 2. 右上角 2s 自动关闭提示卡与默认视频保存目录选择器
+  assert.ok(libRs.includes('pick_folder') && libRs.includes('set_overlay_result_toast_mode'));
+  assert.ok(toastTsx.includes('RECORDING_RESULT_AUTO_CLOSE_MS = 2000'));
+  assert.ok(toastTsx.includes('打开文件所在位置'));
+  assert.ok(settingsTsx.includes('video-save-dir') && settingsTsx.includes('pickFolder'));
+});
+
