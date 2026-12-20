@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
+  DEFAULT_SETTINGS,
   clearPersistedHistory,
   loadPersistedHistory,
   mergeHistoryEntries,
@@ -258,6 +259,7 @@ test('shortcut parser normalizes combinations and detects duplicate conflicts', 
 
   const conflicts = detectShortcutConflicts({
     startCapture: 'F1',
+    pauseRecording: 'F8',
     quickPinClipboard: 'F3',
     startRegionRecord: 'f1',
     togglePinsVisibility: 'Shift+F3',
@@ -736,10 +738,56 @@ test('recording reliability, WASAPI audio, top-right 2s toast, save dir picker, 
   assert.ok(cargoToml.includes('Win32_System_Com_StructuredStorage'));
   assert.ok(cargoToml.includes('Win32_System_Variant'));
 
-  // 2. 右上角 2s 自动关闭提示卡与默认视频保存目录选择器
+  // 2. 右上角 5s 自动关闭提示卡与默认视频保存目录选择器
   assert.ok(libRs.includes('pick_folder') && libRs.includes('set_overlay_result_toast_mode'));
-  assert.ok(toastTsx.includes('RECORDING_RESULT_AUTO_CLOSE_MS = 2000'));
+  assert.ok(toastTsx.includes('RECORDING_RESULT_AUTO_CLOSE_MS = 5000'));
   assert.ok(toastTsx.includes('打开文件所在位置'));
   assert.ok(settingsTsx.includes('video-save-dir') && settingsTsx.includes('pickFolder'));
 });
 
+test('first-F1 flash fix, F1/F8 shortcut defaults, dynamic tray menu, NSIS hooks, autostart init, and recording notices hold', () => {
+  const root = process.cwd();
+  const indexHtml = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const tauriConf = fs.readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8');
+  const hooksNsh = fs.readFileSync(path.join(root, 'src-tauri/windows/hooks.nsh'), 'utf8');
+  const libRs = fs.readFileSync(path.join(root, 'src-tauri/src/lib.rs'), 'utf8');
+  const winRs = fs.readFileSync(path.join(root, 'src-tauri/src/platform/windows.rs'), 'utf8');
+  const appTsx = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+
+  // 1. 默认快捷键极简 F1 + 录制中 F8 暂停，其余留空；默认开启开机自启动与系统声音
+  assert.equal(DEFAULT_SETTINGS.shortcuts.startCapture, 'F1');
+  assert.equal(DEFAULT_SETTINGS.shortcuts.pauseRecording, 'F8');
+  assert.equal(DEFAULT_SETTINGS.shortcuts.startRegionRecord, '');
+  assert.equal(DEFAULT_SETTINGS.shortcuts.quickPinClipboard, '');
+  assert.equal(DEFAULT_SETTINGS.shortcuts.togglePinsVisibility, '');
+  assert.equal(DEFAULT_SETTINGS.recordSystemAudio, true);
+  assert.equal(DEFAULT_SETTINGS.launchAtLogin, true);
+
+  // 2. 首次按 F1 防闪烁：?overlay=1 初始透明背景 + 600ms 兜底 + 双 rAF 显形
+  assert.ok(indexHtml.includes('overlay=1') && indexHtml.includes('transparent'));
+  assert.ok(libRs.includes('Duration::from_millis(600)'));
+  assert.ok(appTsx.includes('requestAnimationFrame(() => {\n            window.requestAnimationFrame'));
+
+  // 3. 托盘动态图标（Idle/Recording/Paused）、移除左键点击截图、右键增加暂停与停止按钮
+  assert.ok(libRs.includes('TrayIconBuilder::with_id("main-tray")'));
+  assert.ok(!libRs.includes('on_tray_icon_event'));
+  assert.ok(libRs.includes('build_tray_icon_for_state') && libRs.includes('TrayRecordingState'));
+  assert.ok(libRs.includes('"pause_resume_record"') && libRs.includes('"stop_record"'));
+
+  // 4. 录制中才启用 F8 低级键盘钩子拦截，避免平时影响其他软件
+  assert.ok(winRs.includes('HOOK_RECORDING_ACTIVE') && winRs.includes('HOOK_BINDING_PAUSE_RECORD'));
+  assert.ok(libRs.includes('set_recording_hook_active'));
+
+  // 5. NSIS 自定义图标、覆盖前结束进程、默认写入自启动注册表 & 首次启动兜底刷新
+  assert.ok(tauriConf.includes('"installerIcon": "icons/icon.ico"'));
+  assert.ok(tauriConf.includes('"uninstallerIcon": "icons/icon.ico"'));
+  assert.ok(tauriConf.includes('"installerHooks": "windows/hooks.nsh"'));
+  assert.ok(hooksNsh.includes('NSIS_HOOK_PREINSTALL') && hooksNsh.includes('NSIS_HOOK_POSTINSTALL'));
+  assert.ok(hooksNsh.includes('StrCmp $UpdateMode "1" +2 0'));
+  assert.ok(libRs.includes('initialize_default_autostart') && libRs.includes('autostart_init.flag'));
+
+  // 6. 原生非抢焦点置顶与可点击录制完成通知（静默录制开始 & 保存成功打开文件夹）
+  assert.ok(winRs.includes('SWP_SHOWWINDOW | SWP_NOACTIVATE'));
+  assert.ok(winRs.includes('spawn_win32_native_notice_toast') && winRs.includes('open_path_in_explorer'));
+  assert.ok(libRs.includes('notify_recording_status') && libRs.includes('position_overlay_no_activate'));
+});

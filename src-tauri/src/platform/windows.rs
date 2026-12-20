@@ -2801,13 +2801,20 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
     fn update_global_shortcut_hook(
         &self,
         bindings: &NativeShortcutBindings,
-    ) -> PlatformResult<[bool; 4]> {
+    ) -> PlatformResult<[bool; 5]> {
         Ok(update_win32_ll_keyboard_bindings(bindings))
     }
 
     fn set_shortcut_recording_paused(&self, paused: bool) {
         HOOK_RECORDING_PAUSED.store(paused, Ordering::Relaxed);
         if paused {
+            HOOK_HELD_VK.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn set_recording_hook_active(&self, active: bool) {
+        HOOK_RECORDING_ACTIVE.store(active, Ordering::Release);
+        if !active {
             HOOK_HELD_VK.store(0, Ordering::Relaxed);
         }
     }
@@ -2820,8 +2827,34 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
         force_activate_win32_overlay(raw_hwnd, rect);
     }
 
+    fn position_overlay_no_activate(&self, raw_hwnd: isize, rect: CaptureRect) {
+        position_win32_overlay_no_activate(raw_hwnd, rect);
+    }
+
     fn show_tray_startup_notice(&self, title: &str, subtitle: &str) {
         spawn_win32_tray_startup_toast(title, subtitle);
+    }
+
+    fn show_native_notice(
+        &self,
+        title: &str,
+        subtitle: &str,
+        duration_ms: u32,
+        open_path: Option<String>,
+        accent_kind: &str,
+    ) {
+        let accent_color = match accent_kind {
+            "recording" => 0x005E_3FF4, // #F43F5E rose-500 (BGR)
+            "success" => 0x0081_B910,   // #10B981 emerald-500 (BGR)
+            _ => 0x00E9_A50E,           // #0EA5E9 sky-500 (BGR)
+        };
+        spawn_win32_native_notice_toast(
+            title,
+            subtitle,
+            duration_ms.clamp(1200, 15000),
+            open_path,
+            accent_color,
+        );
     }
 }
 
@@ -2836,10 +2869,12 @@ const HOOK_MOD_WIN: u32 = 1 << 11;
 const HOOK_BINDING_VALID: u32 = 1 << 16;
 
 static HOOK_BINDING_CAPTURE: AtomicU32 = AtomicU32::new(0);
+static HOOK_BINDING_PAUSE_RECORD: AtomicU32 = AtomicU32::new(0);
 static HOOK_BINDING_RECORD: AtomicU32 = AtomicU32::new(0);
 static HOOK_BINDING_QUICK_PIN: AtomicU32 = AtomicU32::new(0);
 static HOOK_BINDING_TOGGLE_PINS: AtomicU32 = AtomicU32::new(0);
 static HOOK_RECORDING_PAUSED: AtomicBool = AtomicBool::new(false);
+static HOOK_RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOK_INSTALLED_OK: AtomicBool = AtomicBool::new(false);
 static HOOK_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static HOOK_HELD_VK: AtomicU32 = AtomicU32::new(0);
@@ -2964,7 +2999,12 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
 
                 let packed = HOOK_BINDING_VALID | mods | (kb.vkCode & 0xFF);
-                let matched = if packed == HOOK_BINDING_CAPTURE.load(Ordering::Relaxed) {
+                let recording_live = HOOK_RECORDING_ACTIVE.load(Ordering::Acquire);
+                let matched = if recording_live
+                    && packed == HOOK_BINDING_PAUSE_RECORD.load(Ordering::Relaxed)
+                {
+                    Some(NativeShortcutAction::PauseRecording)
+                } else if packed == HOOK_BINDING_CAPTURE.load(Ordering::Relaxed) {
                     Some(NativeShortcutAction::StartCapture)
                 } else if packed == HOOK_BINDING_RECORD.load(Ordering::Relaxed) {
                     Some(NativeShortcutAction::StartRegionRecord)
@@ -3036,16 +3076,18 @@ fn install_win32_ll_keyboard_hook(
         .unwrap_or(false))
 }
 
-fn update_win32_ll_keyboard_bindings(bindings: &NativeShortcutBindings) -> [bool; 4] {
+fn update_win32_ll_keyboard_bindings(bindings: &NativeShortcutBindings) -> [bool; 5] {
     let b0 = encode_win32_hook_shortcut(&bindings.start_capture);
     let b1 = encode_win32_hook_shortcut(&bindings.start_region_record);
     let b2 = encode_win32_hook_shortcut(&bindings.quick_pin_clipboard);
     let b3 = encode_win32_hook_shortcut(&bindings.toggle_pins_visibility);
+    let b4 = encode_win32_hook_shortcut(&bindings.pause_recording);
 
     HOOK_BINDING_CAPTURE.store(b0, Ordering::Relaxed);
     HOOK_BINDING_RECORD.store(b1, Ordering::Relaxed);
     HOOK_BINDING_QUICK_PIN.store(b2, Ordering::Relaxed);
     HOOK_BINDING_TOGGLE_PINS.store(b3, Ordering::Relaxed);
+    HOOK_BINDING_PAUSE_RECORD.store(b4, Ordering::Relaxed);
     HOOK_HELD_VK.store(0, Ordering::Relaxed);
 
     let hook_live = HOOK_INSTALLED_OK.load(Ordering::Acquire);
@@ -3054,6 +3096,7 @@ fn update_win32_ll_keyboard_bindings(bindings: &NativeShortcutBindings) -> [bool
         hook_live && b1 != 0,
         hook_live && b2 != 0,
         hook_live && b3 != 0,
+        hook_live && b4 != 0,
     ]
 }
 
@@ -3136,14 +3179,60 @@ fn force_activate_win32_overlay(raw_hwnd: isize, rect: CaptureRect) {
     }
 }
 
-struct TrayStartupToastText {
+fn position_win32_overlay_no_activate(raw_hwnd: isize, rect: CaptureRect) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    disable_win32_dwm_transitions(raw_hwnd);
+    unsafe {
+        let hwnd = raw_hwnd as HWND;
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            rect.x,
+            rect.y,
+            rect.width.max(1) as i32,
+            rect.height.max(1) as i32,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        );
+    }
+}
+
+struct TrayToastWindowMeta {
     title: Vec<u16>,
     subtitle: Vec<u16>,
     scale: f64,
+    accent_color: DWORD,
+    open_path: Option<String>,
 }
 
-static TRAY_TOAST_TEXT: OnceLock<Mutex<TrayStartupToastText>> = OnceLock::new();
+static TRAY_TOAST_WINDOWS: OnceLock<Mutex<std::collections::HashMap<isize, TrayToastWindowMeta>>> =
+    OnceLock::new();
 static TRAY_TOAST_CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
+
+fn open_path_in_explorer(trimmed: &str) {
+    use std::os::windows::process::CommandExt;
+    let norm = trimmed.replace('/', "\\");
+    let p = std::path::Path::new(&norm);
+    if p.is_dir() {
+        let _ = std::process::Command::new("explorer")
+            .raw_arg(format!("\"{norm}\""))
+            .spawn();
+    } else if p.exists() {
+        let _ = std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{norm}\""))
+            .spawn();
+    } else if let Some(parent) = p.parent() {
+        let parent_str = parent.to_string_lossy().replace('/', "\\");
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::process::Command::new("explorer")
+            .raw_arg(format!("\"{parent_str}\""))
+            .spawn();
+    }
+}
 
 unsafe extern "system" fn tray_startup_toast_proc(
     hwnd: HWND,
@@ -3161,10 +3250,16 @@ unsafe extern "system" fn tray_startup_toast_proc(
                 let w = (rc.right - rc.left).max(1);
                 let h = (rc.bottom - rc.top).max(1);
 
+                let accent_color = TRAY_TOAST_WINDOWS
+                    .get()
+                    .and_then(|m| m.lock().ok())
+                    .and_then(|map| map.get(&(hwnd as isize)).map(|d| d.accent_color))
+                    .unwrap_or(0x00E9_A50E);
+
                 // COLORREF 为 0x00BBGGRR
                 let border_brush = CreateSolidBrush(0x0047_3528); // #283547 深石板边框
                 let bg_brush = CreateSolidBrush(0x0026_170F); // #0F1726 深邃底色
-                let accent_brush = CreateSolidBrush(0x00E9_A50E); // #0EA5E9 天青强调色
+                let accent_brush = CreateSolidBrush(accent_color);
 
                 let outer_rc = RECT {
                     left: 0,
@@ -3194,89 +3289,99 @@ unsafe extern "system" fn tray_startup_toast_proc(
                 DeleteObject(bg_brush);
                 DeleteObject(accent_brush);
 
-                if let Some(lock) = TRAY_TOAST_TEXT.get() {
-                    if let Ok(data) = lock.lock() {
-                        let sc = data.scale.clamp(1.0, 3.0);
-                        let title_h = -((14.0 * sc).round() as i32);
-                        let sub_h = -((12.0 * sc).round() as i32);
-                        let face = to_wide_null("Microsoft YaHei UI");
+                if let Some(lock) = TRAY_TOAST_WINDOWS.get() {
+                    if let Ok(map) = lock.lock() {
+                        if let Some(data) = map.get(&(hwnd as isize)) {
+                            let sc = data.scale.clamp(1.0, 3.0);
+                            let title_h = -((14.0 * sc).round() as i32);
+                            let sub_h = -((12.0 * sc).round() as i32);
+                            let face = to_wide_null("Microsoft YaHei UI");
 
-                        let font_title = CreateFontW(
-                            title_h,
-                            0,
-                            0,
-                            0,
-                            600,
-                            0,
-                            0,
-                            0,
-                            DEFAULT_CHARSET,
-                            0,
-                            0,
-                            CLEARTYPE_QUALITY,
-                            0,
-                            face.as_ptr(),
-                        );
-                        let font_sub = CreateFontW(
-                            sub_h,
-                            0,
-                            0,
-                            0,
-                            400,
-                            0,
-                            0,
-                            0,
-                            DEFAULT_CHARSET,
-                            0,
-                            0,
-                            CLEARTYPE_QUALITY,
-                            0,
-                            face.as_ptr(),
-                        );
+                            let font_title = CreateFontW(
+                                title_h,
+                                0,
+                                0,
+                                0,
+                                600,
+                                0,
+                                0,
+                                0,
+                                DEFAULT_CHARSET,
+                                0,
+                                0,
+                                CLEARTYPE_QUALITY,
+                                0,
+                                face.as_ptr(),
+                            );
+                            let font_sub = CreateFontW(
+                                sub_h,
+                                0,
+                                0,
+                                0,
+                                400,
+                                0,
+                                0,
+                                0,
+                                DEFAULT_CHARSET,
+                                0,
+                                0,
+                                CLEARTYPE_QUALITY,
+                                0,
+                                face.as_ptr(),
+                            );
 
-                        let _ = SetBkMode(hdc, TRANSPARENT_BK);
-                        let pad_left = (16.0 * sc).round() as i32;
-                        let pad_right = (12.0 * sc).round() as i32;
-                        let top_split = (h as f32 * 0.52).round() as i32;
+                            let _ = SetBkMode(hdc, TRANSPARENT_BK);
+                            let pad_left = (16.0 * sc).round() as i32;
+                            let pad_right = (12.0 * sc).round() as i32;
+                            let top_split = (h as f32 * 0.52).round() as i32;
 
-                        let mut title_rc = RECT {
-                            left: pad_left,
-                            top: (8.0 * sc).round() as i32,
-                            right: (w - pad_right).max(pad_left + 10),
-                            bottom: top_split,
-                        };
-                        let old_font = SelectObject(hdc, font_title);
-                        let _ = SetTextColor(hdc, 0x00FA_F8F5);
-                        let _ = DrawTextW(
-                            hdc,
-                            data.title.as_ptr(),
-                            -1,
-                            &mut title_rc,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                        );
+                            let mut title_rc = RECT {
+                                left: pad_left,
+                                top: (8.0 * sc).round() as i32,
+                                right: (w - pad_right).max(pad_left + 10),
+                                bottom: top_split,
+                            };
+                            let old_font = SelectObject(hdc, font_title);
+                            let _ = SetTextColor(hdc, 0x00FA_F8F5);
+                            let _ = DrawTextW(
+                                hdc,
+                                data.title.as_ptr(),
+                                -1,
+                                &mut title_rc,
+                                DT_LEFT
+                                    | DT_VCENTER
+                                    | DT_SINGLELINE
+                                    | DT_NOPREFIX
+                                    | DT_END_ELLIPSIS,
+                            );
 
-                        let mut sub_rc = RECT {
-                            left: pad_left,
-                            top: top_split - (2.0 * sc).round() as i32,
-                            right: (w - pad_right).max(pad_left + 10),
-                            bottom: h - (8.0 * sc).round() as i32,
-                        };
-                        let _ = SelectObject(hdc, font_sub);
-                        let _ = SetTextColor(hdc, 0x00D8_B494);
-                        let _ = DrawTextW(
-                            hdc,
-                            data.subtitle.as_ptr(),
-                            -1,
-                            &mut sub_rc,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                        );
+                            let mut sub_rc = RECT {
+                                left: pad_left,
+                                top: top_split - (2.0 * sc).round() as i32,
+                                right: (w - pad_right).max(pad_left + 10),
+                                bottom: h - (8.0 * sc).round() as i32,
+                            };
+                            let _ = SelectObject(hdc, font_sub);
+                            let _ = SetTextColor(hdc, 0x00D8_B494);
+                            let _ = DrawTextW(
+                                hdc,
+                                data.subtitle.as_ptr(),
+                                -1,
+                                &mut sub_rc,
+                                DT_LEFT
+                                    | DT_VCENTER
+                                    | DT_SINGLELINE
+                                    | DT_NOPREFIX
+                                    | DT_END_ELLIPSIS,
+                            );
 
-                        let _ = SelectObject(hdc, old_font);
-                        if font_title != 0 {
-                            DeleteObject(font_title);
-                        }
-                        if font_sub != 0 {
-                            DeleteObject(font_sub);
+                            let _ = SelectObject(hdc, old_font);
+                            if font_title != 0 {
+                                DeleteObject(font_title);
+                            }
+                            if font_sub != 0 {
+                                DeleteObject(font_sub);
+                            }
                         }
                     };
                 }
@@ -3284,7 +3389,19 @@ unsafe extern "system" fn tray_startup_toast_proc(
             }
             0
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_TIMER => {
+        WM_LBUTTONDOWN => {
+            let open_path = TRAY_TOAST_WINDOWS
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|map| map.get(&(hwnd as isize)).and_then(|d| d.open_path.clone()));
+            if let Some(p) = open_path.filter(|s| !s.trim().is_empty()) {
+                open_path_in_explorer(&p);
+            }
+            let _ = KillTimer(hwnd, 1);
+            let _ = DestroyWindow(hwnd);
+            0
+        }
+        WM_RBUTTONDOWN | WM_TIMER => {
             let _ = KillTimer(hwnd, 1);
             let _ = DestroyWindow(hwnd);
             0
@@ -3295,6 +3412,11 @@ unsafe extern "system" fn tray_startup_toast_proc(
             0
         }
         WM_DESTROY => {
+            if let Some(lock) = TRAY_TOAST_WINDOWS.get() {
+                if let Ok(mut map) = lock.lock() {
+                    map.remove(&(hwnd as isize));
+                }
+            }
             PostQuitMessage(0);
             0
         }
@@ -3303,22 +3425,19 @@ unsafe extern "system" fn tray_startup_toast_proc(
 }
 
 fn spawn_win32_tray_startup_toast(title: &str, subtitle: &str) {
+    spawn_win32_native_notice_toast(title, subtitle, 3400, None, 0x00E9_A50E);
+}
+
+fn spawn_win32_native_notice_toast(
+    title: &str,
+    subtitle: &str,
+    duration_ms: u32,
+    open_path: Option<String>,
+    accent_color: DWORD,
+) {
     let title_w = to_wide_null(title);
     let subtitle_w = to_wide_null(subtitle);
     let scale = query_system_scale_factor().clamp(1.0, 3.0);
-
-    let store = TRAY_TOAST_TEXT.get_or_init(|| {
-        Mutex::new(TrayStartupToastText {
-            title: Vec::new(),
-            subtitle: Vec::new(),
-            scale: 1.0,
-        })
-    });
-    if let Ok(mut guard) = store.lock() {
-        guard.title = title_w;
-        guard.subtitle = subtitle_w;
-        guard.scale = scale;
-    };
 
     let _ = thread::Builder::new()
         .name("snaplite-tray-toast".into())
@@ -3357,13 +3476,13 @@ fn spawn_win32_tray_startup_toast(title: &str, subtitle: &str) {
                 0,
             );
 
-            let card_w = (324.0 * scale).round() as i32;
-            let card_h = (70.0 * scale).round() as i32;
+            let card_w = (336.0 * scale).round() as i32;
+            let card_h = (72.0 * scale).round() as i32;
             let margin = (14.0 * scale).round() as i32;
             let pos_x = (work.right - card_w - margin).max(work.left + 8);
             let pos_y = (work.bottom - card_h - margin).max(work.top + 8);
 
-            let win_name = to_wide_null("SnapLite Ready");
+            let win_name = to_wide_null("SnapLite Notice");
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class_name.as_ptr(),
@@ -3382,6 +3501,20 @@ fn spawn_win32_tray_startup_toast(title: &str, subtitle: &str) {
                 return;
             }
 
+            let store = TRAY_TOAST_WINDOWS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+            if let Ok(mut map) = store.lock() {
+                map.insert(
+                    hwnd as isize,
+                    TrayToastWindowMeta {
+                        title: title_w,
+                        subtitle: subtitle_w,
+                        scale,
+                        accent_color,
+                        open_path,
+                    },
+                );
+            }
+
             disable_win32_dwm_transitions(hwnd as isize);
             let corner_pref: DWORD = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
@@ -3392,7 +3525,7 @@ fn spawn_win32_tray_startup_toast(title: &str, subtitle: &str) {
             );
 
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetTimer(hwnd, 1, 3400, std::ptr::null());
+            let _ = SetTimer(hwnd, 1, duration_ms, std::ptr::null());
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, 0, 0, 0) > 0 {

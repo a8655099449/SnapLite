@@ -2,7 +2,6 @@ import { APP_VERSION, DEFAULT_GITHUB_REPO, compareVersions } from '../constants/
 import { SafeStorage, safeStorage } from './safeStorage';
 
 export const UPDATE_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 小时冷却防 GitHub API 403
-export const SELF_HOSTED_MANIFEST_URL = 'https://releases.kkjss.top/snaplite/latest.json';
 export const MEMORY_CACHE_TTL_MS = 5 * 60 * 1000; // 5 分钟内存缓存
 export const STARTUP_CHECK_DELAY_MS = 3000; // 启动延迟 3 秒检查一次
 
@@ -172,73 +171,8 @@ export async function checkForUpdates(options: UpdaterOptions = {}): Promise<Upd
     };
   }
 
-  // 3. 优先请求自建镜像更新源（releases.kkjss.top，无 API 限流），失败再自动兜底 GitHub Releases
+  // 3. 发起 GitHub Releases Latest 请求
   try {
-    const manifestUrl =
-      !options.fetcher && repo.toLowerCase() === 'a8655099449/snaplite'
-        ? SELF_HOSTED_MANIFEST_URL
-        : null;
-    if (manifestUrl) {
-      try {
-        const mRes = await fetcher(manifestUrl, {
-          headers: { Accept: 'application/json' },
-        });
-        if (mRes.ok) {
-          const m = (await mRes.json()) as {
-            tag_name?: string;
-            version?: string;
-            name?: string;
-            notes?: string;
-            release_url?: string;
-            published_at?: string;
-            assets?: Array<{
-              name?: string;
-              download_url?: string;
-              size?: number;
-              sha256?: string;
-            }>;
-          };
-          const rawTag = m.tag_name ?? m.version;
-          if (typeof rawTag === 'string' && rawTag.trim()) {
-            const latestVersion = rawTag.trim().replace(/^v/i, '');
-            const assets: ReleaseAssetInfo[] = (m.assets ?? []).map((a) => ({
-              name: a.name ?? 'unknown',
-              browserDownloadUrl: a.download_url ?? '',
-              size: a.size ?? 0,
-              sha256:
-                typeof a.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(a.sha256.trim())
-                  ? a.sha256.trim().toLowerCase()
-                  : undefined,
-            }));
-            const basePayload: Omit<UpdateCheckResult, 'fromCache' | 'status'> = {
-              currentVersion,
-              latestVersion,
-              releaseName: m.name || `SnapLite v${latestVersion}`,
-              releaseNotes: m.notes ?? '',
-              htmlUrl: m.release_url || `https://github.com/${repo}/releases/tag/v${latestVersion}`,
-              publishedAt: m.published_at,
-              assets,
-              checkedAt: now,
-            };
-            storage.setItem(STORAGE_LAST_CHECK_KEY, String(now));
-            memoryCache = {
-              repo,
-              expiresAt: now + MEMORY_CACHE_TTL_MS,
-              payload: basePayload,
-            };
-            storage.setJSON(STORAGE_CACHED_RELEASE_KEY, basePayload);
-            return {
-              ...basePayload,
-              status: resolveStatus(currentVersion, latestVersion, skipped),
-              fromCache: false,
-            };
-          }
-        }
-      } catch {
-        // Fall through silently to GitHub Releases API fallback
-      }
-    }
-
     const url = `https://api.github.com/repos/${repo}/releases/latest`;
     const res = await fetcher(url, {
       headers: {

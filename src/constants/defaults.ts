@@ -23,9 +23,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
   shortcuts: {
     startCapture: 'F1',
-    startRegionRecord: 'F2',
-    quickPinClipboard: 'F3',
-    togglePinsVisibility: 'Shift+F3',
+    pauseRecording: 'F8',
+    startRegionRecord: '',
+    quickPinClipboard: '',
+    togglePinsVisibility: '',
   },
   defaultSaveDir: 'C:\\Users\\Public\\Pictures\\SnapLite',
   videoSaveDir: 'C:\\Users\\Public\\Videos\\SnapLite',
@@ -46,20 +47,29 @@ export const DEFAULT_SETTINGS: AppSettings = {
   recordShowCursor: true,
   recordSystemAudio: true,
   closeToTray: true,
-  launchAtLogin: false,
+  launchAtLogin: true,
   autoCheckUpdates: false, // 默认关闭后台与启动自动轮询
   githubRepo: DEFAULT_GITHUB_REPO,
 };
 
 export function loadPersistedSettings(): AppSettings {
   const saved = safeStorage.getJSON<Partial<AppSettings>>(SETTINGS_STORAGE_KEY, {});
+  const savedShortcuts = (saved.shortcuts ?? {}) as Partial<AppSettings['shortcuts']>;
   return {
     ...DEFAULT_SETTINGS,
     ...saved,
     videoSaveDir: saved.videoSaveDir ?? DEFAULT_SETTINGS.videoSaveDir,
+    recordSystemAudio:
+      saved.recordSystemAudio === undefined ? true : saved.recordSystemAudio,
+    launchAtLogin:
+      saved.launchAtLogin === undefined ? true : saved.launchAtLogin,
     shortcuts: {
-      ...DEFAULT_SETTINGS.shortcuts,
-      ...(saved.shortcuts ?? {}),
+      startCapture: savedShortcuts.startCapture ?? DEFAULT_SETTINGS.shortcuts.startCapture,
+      pauseRecording: savedShortcuts.pauseRecording ?? DEFAULT_SETTINGS.shortcuts.pauseRecording,
+      startRegionRecord: savedShortcuts.startRegionRecord ?? DEFAULT_SETTINGS.shortcuts.startRegionRecord,
+      quickPinClipboard: savedShortcuts.quickPinClipboard ?? DEFAULT_SETTINGS.shortcuts.quickPinClipboard,
+      togglePinsVisibility:
+        savedShortcuts.togglePinsVisibility ?? DEFAULT_SETTINGS.shortcuts.togglePinsVisibility,
     },
   };
 }

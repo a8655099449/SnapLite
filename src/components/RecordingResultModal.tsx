@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
@@ -11,7 +11,7 @@ import { formatBytes, formatDurationMs } from '../utils/naming';
 
 export const RECORDING_RESULT_TOAST_WIDTH = 324;
 export const RECORDING_RESULT_TOAST_HEIGHT = 104;
-export const RECORDING_RESULT_AUTO_CLOSE_MS = 2000;
+export const RECORDING_RESULT_AUTO_CLOSE_MS = 5000;
 
 interface RecordingResultModalProps {
   result: RecordingResult;
@@ -34,21 +34,28 @@ export const RecordingResultModal: React.FC<RecordingResultModalProps> = ({
 }) => {
   const [hovered, setHovered] = useState(false);
   const [mounted, setMounted] = useState(false);
+  const onCloseRef = useRef(onClose);
 
-  // 触发右上角缩放入场动效
   useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  // 每次新录制结果到来时重置入场动画与悬停态
+  useEffect(() => {
+    setHovered(false);
+    setMounted(false);
     const raf = window.requestAnimationFrame(() => setMounted(true));
     return () => window.cancelAnimationFrame(raf);
-  }, []);
+  }, [result.sessionId, result.filePath]);
 
-  // 2 秒自动关闭（鼠标悬停时暂停倒计时，移开后继续）
+  // 5 秒自动关闭（鼠标悬停时暂停倒计时，移开后继续；使用 ref 防止父组件重绘意外重置定时器）
   useEffect(() => {
     if (hovered) return;
     const timer = window.setTimeout(() => {
-      onClose();
+      onCloseRef.current();
     }, RECORDING_RESULT_AUTO_CLOSE_MS);
     return () => window.clearTimeout(timer);
-  }, [hovered, onClose, result.filePath]);
+  }, [hovered, result.sessionId, result.filePath]);
 
   const previewImg = result.thumbnailUrl || (result.format === 'gif' ? result.previewUrl : undefined);
 
@@ -153,7 +160,7 @@ export const RecordingResultModal: React.FC<RecordingResultModalProps> = ({
           )}
         </div>
 
-        {/* 2s 自动关闭进度条（悬停暂停） */}
+        {/* 5s 自动关闭进度条（悬停暂停） */}
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-slate-200/70 dark:bg-slate-800">
           <div
             className="h-full origin-left bg-sky-500"

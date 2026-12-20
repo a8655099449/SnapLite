@@ -144,6 +144,7 @@ pub type PlatformResult<T> = Result<T, PlatformError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeShortcutAction {
     StartCapture,
+    PauseRecording,
     StartRegionRecord,
     QuickPinClipboard,
     TogglePinsVisibility,
@@ -152,6 +153,7 @@ pub enum NativeShortcutAction {
 #[derive(Debug, Clone, Default)]
 pub struct NativeShortcutBindings {
     pub start_capture: String,
+    pub pause_recording: String,
     pub start_region_record: String,
     pub quick_pin_clipboard: String,
     pub toggle_pins_visibility: String,
@@ -206,12 +208,15 @@ pub trait PlatformCaptureBackend: Send + Sync {
     fn update_global_shortcut_hook(
         &self,
         _bindings: &NativeShortcutBindings,
-    ) -> PlatformResult<[bool; 4]> {
-        Ok([false, false, false, false])
+    ) -> PlatformResult<[bool; 5]> {
+        Ok([false, false, false, false, false])
     }
 
     /// 在用户在偏好设置中录入新快捷键期间临时挂起低级键盘钩子拦截
     fn set_shortcut_recording_paused(&self, _paused: bool) {}
+
+    /// 标记当前是否正在录制中（仅在录制中时才由底层钩子拦截 F8 等暂停键，避免平时影响其他软件）
+    fn set_recording_hook_active(&self, _active: bool) {}
 
     /// 预配置覆盖层窗口属性（如禁用 Windows DWM 缩放/弹出过渡动画），消除打开或退出选区时的画面抖动
     fn prepare_overlay_window(&self, _raw_hwnd: isize) {}
@@ -219,8 +224,22 @@ pub trait PlatformCaptureBackend: Send + Sync {
     /// 突破后台进程的窗口前台锁（Windows Foreground Lock），确保后台按 F1 时选区覆盖层立即置顶并获取键盘焦点
     fn activate_overlay_window(&self, _raw_hwnd: isize, _rect: CaptureRect) {}
 
+    /// 以置顶且不抢占焦点的模式定位并显示覆盖层/迷你胶囊/结果通知小窗
+    fn position_overlay_no_activate(&self, _raw_hwnd: isize, _rect: CaptureRect) {}
+
     /// 静默启动驻留系统托盘后弹出轻量无焦点抢占的就绪提示卡片（不受系统勿扰模式吞通知影响）
     fn show_tray_startup_notice(&self, _title: &str, _subtitle: &str) {}
+
+    /// 弹出轻量原生录制状态通知卡片（如静默开录提醒、录制完成点击打开所在目录）
+    fn show_native_notice(
+        &self,
+        _title: &str,
+        _subtitle: &str,
+        _duration_ms: u32,
+        _open_path: Option<String>,
+        _accent_kind: &str,
+    ) {
+    }
 }
 
 pub fn create_platform_backend() -> Box<dyn PlatformCaptureBackend> {

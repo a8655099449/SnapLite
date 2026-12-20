@@ -180,21 +180,6 @@ jobs:
             dist-installers/*.msi
             dist-installers/SHA256SUMS.txt
 
-      - name: Sync installers & latest.json to self-hosted mirror (keep 5 versions)
-        env:
-          ASSETS_SSH_HOST: ${{ secrets.ASSETS_SSH_HOST }}
-          ASSETS_SSH_USER: ${{ secrets.ASSETS_SSH_USER || 'liteupload' }}
-          ASSETS_SSH_KEY: ${{ secrets.ASSETS_SSH_KEY }}
-          ASSETS_REMOTE_DIR: ${{ secrets.ASSETS_REMOTE_DIR || '/lite-releases' }}
-          RELEASES_BASE_URL: https://releases.kkjss.top
-        run: |
-          node scripts/publish-selfhost-release.mjs \
-            --app=snaplite \
-            --tag="${{ steps.meta.outputs.tag }}" \
-            --dir="dist-installers" \
-            --repo="${{ github.repository }}" \
-            --notes-file="release-body.md"
-
       - name: Archive CHANGELOG & bump to next base-10 version
         if: github.ref == 'refs/heads/main'
         run: |

@@ -5,6 +5,7 @@ import {
   Mic,
   MicOff,
   MousePointer,
+  Pause,
   Play,
   Square,
   X,
@@ -14,7 +15,7 @@ import { formatDurationMs } from '../utils/naming';
 
 export type RecordingLifecyclePhase = 'ready' | 'countdown' | 'recording' | 'paused';
 
-export const MINI_RECORDING_PILL_WIDTH = 244;
+export const MINI_RECORDING_PILL_WIDTH = 324;
 export const MINI_RECORDING_PILL_HEIGHT = 40;
 
 export function computeInitialRecordingPillPosition(
@@ -51,6 +52,7 @@ interface RecordingOverlayProps {
   recordAudio: boolean;
   silentHidden: boolean;
   stopShortcutLabel: string;
+  pauseShortcutLabel?: string;
   isDesktopOverlay?: boolean;
   onChangeMode: (mode: RecordingFormat) => void;
   onChangeFps: (fps: number) => void;
@@ -58,6 +60,7 @@ interface RecordingOverlayProps {
   onToggleCursor: () => void;
   onToggleAudio: () => void;
   onToggleSilentHidden: () => void;
+  onTogglePause: () => void;
   onStartNow: () => void;
   onStop: () => void;
   onDiscard: () => void;
@@ -75,6 +78,7 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
   recordAudio,
   silentHidden,
   stopShortcutLabel,
+  pauseShortcutLabel = 'F8',
   isDesktopOverlay = false,
   onChangeMode,
   onChangeFps,
@@ -82,11 +86,18 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
   onToggleCursor,
   onToggleAudio,
   onToggleSilentHidden,
+  onTogglePause,
   onStartNow,
   onStop,
   onDiscard,
 }) => {
   const isStarted = phase === 'recording' || phase === 'paused';
+  const isPaused = phase === 'paused';
+  const cleanStopKey = stopShortcutLabel.trim();
+  const cleanPauseKey = pauseShortcutLabel.trim();
+  const stopSuffix = cleanStopKey ? ` (${cleanStopKey})` : '';
+  const pauseSuffix = cleanPauseKey ? ` (${cleanPauseKey})` : '';
+  const stopHintText = cleanStopKey ? `随时按 ${cleanStopKey} 结束录制` : '可随时右键托盘结束录制';
 
   const [capsulePos, setCapsulePos] = useState(() =>
     computeInitialRecordingPillPosition(
@@ -127,7 +138,7 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
     };
   }, [dragStart, isDesktopOverlay]);
 
-  // 纯静默录制态：零屏幕选框与悬浮面板干扰（桌面端窗口已隐藏；Web 预览仅在右下托盘边保留极轻量可点击停止微标）
+  // 纯静默录制态：零屏幕选框与悬浮面板干扰（桌面端窗口已隐藏并用红色托盘+启动卡片提示；Web 预览保留右下角状态微标）
   if (isStarted && silentHidden) {
     if (isDesktopOverlay) {
       return null;
@@ -139,21 +150,36 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
         data-testid="silent-recording-indicator"
         className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-lg border border-slate-700/80 bg-slate-900/92 px-2.5 py-1.5 text-xs text-slate-200 shadow-lg backdrop-blur-md"
       >
-        <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse" />
+        <span
+          className={`h-2 w-2 rounded-full ${
+            isPaused ? 'bg-amber-400' : 'bg-rose-500 animate-pulse'
+          }`}
+        />
+        <span className="font-medium whitespace-nowrap">
+          {isPaused ? '已暂停' : '静默录制中'}
+        </span>
         <span className="font-mono tabular-nums">{formatDurationMs(elapsedMs)}</span>
+        <button
+          type="button"
+          aria-label={isPaused ? '继续录制' : '暂停录制'}
+          onClick={onTogglePause}
+          className="rounded bg-slate-700 px-2 py-0.5 font-medium text-slate-100 hover:bg-slate-600 whitespace-nowrap"
+        >
+          {isPaused ? `继续${pauseSuffix}` : `暂停${pauseSuffix}`}
+        </button>
         <button
           type="button"
           aria-label="停止并完成录制"
           onClick={onStop}
-          className="rounded bg-rose-600 px-2 py-0.5 font-medium text-white hover:bg-rose-500"
+          className="rounded bg-rose-600 px-2 py-0.5 font-medium text-white hover:bg-rose-500 whitespace-nowrap"
         >
-          停止 ({stopShortcutLabel})
+          停止{stopSuffix}
         </button>
       </div>
     );
   }
 
-  // 桌面端已开录的迷你胶囊窗口模式：整个 244x40 小窗即停止胶囊本身，100% 可点击且不遮挡录制区域
+  // 桌面端已开录的迷你胶囊窗口模式：整个 324x40 小窗即控制条本身，包含状态指示、暂停(F8)、停止与静默隐藏
   if (isStarted && isDesktopOverlay) {
     return (
       <div
@@ -163,12 +189,32 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
         className="flex h-screen w-screen select-none items-center justify-between gap-2 rounded-lg border border-slate-700/90 bg-slate-900/96 px-2.5 text-xs text-slate-100 shadow-xl"
       >
         <div className="flex items-center gap-1.5 font-mono tabular-nums">
-          <span className="h-2 w-2 shrink-0 rounded-full bg-rose-500 animate-pulse" />
+          <span
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              isPaused ? 'bg-amber-400' : 'bg-rose-500 animate-pulse'
+            }`}
+          />
           <span className="font-semibold">{formatDurationMs(elapsedMs)}</span>
-          <span className="text-[10px] text-slate-400">{mode.toUpperCase()}</span>
+          <span className="text-[10px] text-slate-400 whitespace-nowrap">
+            {isPaused ? '已暂停' : mode.toUpperCase()}
+          </span>
         </div>
 
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            aria-label={isPaused ? '继续录制' : '暂停录制'}
+            onClick={onTogglePause}
+            className={`flex h-6 items-center gap-1 rounded px-2 text-xs font-medium whitespace-nowrap transition-colors ${
+              isPaused
+                ? 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30'
+                : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+            }`}
+          >
+            {isPaused ? <Play className="h-2.5 w-2.5 fill-current" /> : <Pause className="h-2.5 w-2.5 fill-current" />}
+            <span>{isPaused ? `继续${pauseSuffix}` : `暂停${pauseSuffix}`}</span>
+          </button>
+
           <button
             type="button"
             aria-label="停止并完成录制"
@@ -176,13 +222,13 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
             className="flex h-6 items-center gap-1 rounded bg-rose-600 px-2.5 text-xs font-medium whitespace-nowrap text-white transition-colors hover:bg-rose-500"
           >
             <Square className="h-2.5 w-2.5 fill-current" />
-            <span>停止 ({stopShortcutLabel})</span>
+            <span>停止</span>
           </button>
 
           <button
             type="button"
             aria-label="隐藏控制条进入纯静默录制"
-            title={`隐藏控制条（随时按 ${stopShortcutLabel} 结束录制）`}
+            title={`隐藏控制条（${stopHintText}）`}
             onClick={onToggleSilentHidden}
             className="flex h-6 w-6 items-center justify-center rounded text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-100"
           >
@@ -195,7 +241,7 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
 
   return (
     <>
-      {/* 选区预览细框：录制开始后仅保留极弱 1px 虚线无干扰提示，避免重度红框干扰视线 */}
+      {/* 选区预览细框：录制中保留清晰可见但不刺眼的虚线框，暂停时切换琥珀色 */}
       <div
         data-testid="recording-region-frame"
         style={{
@@ -206,7 +252,9 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
         }}
         className={`pointer-events-none fixed z-40 rounded-xs border ${
           isStarted
-            ? 'border-dashed border-slate-400/45'
+            ? isPaused
+              ? 'border-dashed border-amber-400/80'
+              : 'border-dashed border-rose-400/75'
             : 'border-sky-400'
         }`}
       >
@@ -228,7 +276,7 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
         )}
       </div>
 
-      {/* 极简悬浮控制条：录制开始后自动收敛为超紧凑迷你胶囊 */}
+      {/* 极简悬浮控制条：录制开始后收敛为紧凑胶囊并显示录制中/已暂停状态 */}
       <div
         role="region"
         aria-label="选框录制悬浮控制胶囊"
@@ -323,7 +371,7 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
               <button
                 type="button"
                 aria-label="切换录制系统声音与麦克风"
-                title={recordAudio ? '录制声音：开启' : '录制声音：关闭'}
+                title={recordAudio ? '录制声音：开启（默认）' : '录制声音：关闭'}
                 onClick={onToggleAudio}
                 className={`flex h-6 items-center gap-1 rounded px-1.5 text-[11px] whitespace-nowrap transition-colors ${
                   recordAudio
@@ -339,7 +387,7 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
             <button
               type="button"
               aria-label="切换纯静默无界面录制"
-              title={`开录后完全隐藏界面，按 ${stopShortcutLabel} 结束录制`}
+              title={`开录后隐藏控制条（托盘变红点提示，${stopHintText}）`}
               onClick={onToggleSilentHidden}
               className={`flex h-6 items-center gap-1 rounded px-1.5 text-[11px] whitespace-nowrap transition-colors ${
                 silentHidden
@@ -361,7 +409,7 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
                 className="flex h-6 items-center gap-1 rounded bg-rose-600 px-2.5 text-xs font-medium whitespace-nowrap text-white transition-colors hover:bg-rose-500"
               >
                 <Play className="h-3 w-3 fill-current" />
-                <span>开始 ({stopShortcutLabel}停)</span>
+                <span>开始{cleanPauseKey ? ` (${cleanPauseKey}暂停)` : ''}</span>
               </button>
             )}
 
@@ -376,28 +424,48 @@ export const RecordingOverlay: React.FC<RecordingOverlayProps> = ({
             </button>
           </>
         ) : (
-          /* 录制进行中：仅展示极简计时器 + 一键停止按钮 + 静默隐藏按钮 */
+          /* 录制进行中：清晰展示状态圆点 + 计时器 + 暂停/继续 (F8) + 停止 + 静默隐藏 */
           <>
-            <span className="h-2 w-2 shrink-0 rounded-full bg-rose-500 animate-pulse" />
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                isPaused ? 'bg-amber-400' : 'bg-rose-500 animate-pulse'
+              }`}
+            />
             <span className="font-mono text-xs font-semibold tabular-nums">
               {formatDurationMs(elapsedMs)}
             </span>
-            <span className="font-mono text-[10px] text-slate-400">{mode.toUpperCase()}</span>
+            <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+              {isPaused ? '已暂停' : mode.toUpperCase()}
+            </span>
+
+            <button
+              type="button"
+              aria-label={isPaused ? '继续录制' : '暂停录制'}
+              onClick={onTogglePause}
+              className={`ml-1 flex h-6 items-center gap-1 rounded px-2 text-xs font-medium whitespace-nowrap transition-colors ${
+                isPaused
+                  ? 'bg-amber-500/20 text-amber-700 hover:bg-amber-500/30 dark:text-amber-300'
+                  : 'bg-slate-200/90 text-slate-800 hover:bg-slate-300/90 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700'
+              }`}
+            >
+              {isPaused ? <Play className="h-2.5 w-2.5 fill-current" /> : <Pause className="h-2.5 w-2.5 fill-current" />}
+              <span>{isPaused ? `继续${pauseSuffix}` : `暂停${pauseSuffix}`}</span>
+            </button>
 
             <button
               type="button"
               aria-label="停止并完成录制"
               onClick={onStop}
-              className="ml-1 flex h-6 items-center gap-1 rounded bg-rose-600 px-2.5 text-xs font-medium whitespace-nowrap text-white transition-colors hover:bg-rose-500"
+              className="flex h-6 items-center gap-1 rounded bg-rose-600 px-2.5 text-xs font-medium whitespace-nowrap text-white transition-colors hover:bg-rose-500"
             >
               <Square className="h-2.5 w-2.5 fill-current" />
-              <span>停止 ({stopShortcutLabel})</span>
+              <span>停止{stopSuffix}</span>
             </button>
 
             <button
               type="button"
               aria-label="隐藏控制条进入纯静默录制"
-              title={`隐藏控制条（按 ${stopShortcutLabel} 结束录制）`}
+              title={`隐藏控制条（${stopHintText}）`}
               onClick={onToggleSilentHidden}
               className="flex h-6 w-6 items-center justify-center rounded text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
             >

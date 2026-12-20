@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{
     image::Image,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    tray::TrayIconBuilder,
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, State,
     WindowEvent, Wry,
 };
@@ -31,9 +31,17 @@ use tauri_plugin_global_shortcut::{
     Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayRecordingState {
+    Idle,
+    Recording,
+    Paused,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RegisteredShortcuts {
     pub start_capture: Option<Shortcut>,
+    pub pause_recording: Option<Shortcut>,
     pub start_region_record: Option<Shortcut>,
     pub quick_pin_clipboard: Option<Shortcut>,
     pub toggle_pins_visibility: Option<Shortcut>,
@@ -60,10 +68,10 @@ pub struct AppNativeState {
     pub pins_visible: AtomicBool,
     pub shortcut_recording_paused: AtomicBool,
     pub recording_active: AtomicBool,
+    pub recording_paused: AtomicBool,
     pub overlay_capturing: AtomicBool,
     pub ignore_shortcuts_until_ms: AtomicU64,
     pub overlay_present_seq: AtomicU64,
-    pub last_tray_capture_ms: AtomicU64,
     pub last_shortcut_dispatch: Mutex<(Option<NativeShortcutAction>, u64)>,
     pub active_shortcuts: Mutex<RegisteredShortcuts>,
     pub applied_shortcut_cfg: Mutex<Option<ShortcutConfig>>,
@@ -71,14 +79,32 @@ pub struct AppNativeState {
     pub prepared_overlay: Mutex<Option<PreparedOverlayPayload>>,
     pub last_overlay_full_bounds: Mutex<Option<CaptureRect>>,
     pub autostart_menu_item: Mutex<Option<CheckMenuItem<Wry>>>,
+    pub tray_capture_item: Mutex<Option<MenuItem<Wry>>>,
+    pub tray_record_item: Mutex<Option<MenuItem<Wry>>>,
+    pub tray_pause_item: Mutex<Option<MenuItem<Wry>>>,
+    pub tray_stop_item: Mutex<Option<MenuItem<Wry>>>,
+}
+
+fn default_start_capture_shortcut() -> String {
+    "F1".into()
+}
+
+fn default_pause_recording_shortcut() -> String {
+    "F8".into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShortcutConfig {
+    #[serde(default = "default_start_capture_shortcut")]
     pub start_capture: String,
+    #[serde(default = "default_pause_recording_shortcut")]
+    pub pause_recording: String,
+    #[serde(default)]
     pub quick_pin_clipboard: String,
+    #[serde(default)]
     pub start_region_record: String,
+    #[serde(default)]
     pub toggle_pins_visibility: String,
 }
 
@@ -86,9 +112,10 @@ impl Default for ShortcutConfig {
     fn default() -> Self {
         Self {
             start_capture: "F1".into(),
-            start_region_record: "F2".into(),
-            quick_pin_clipboard: "F3".into(),
-            toggle_pins_visibility: "Shift+F3".into(),
+            pause_recording: "F8".into(),
+            start_region_record: String::new(),
+            quick_pin_clipboard: String::new(),
+            toggle_pins_visibility: String::new(),
         }
     }
 }
@@ -292,6 +319,141 @@ impl Drop for OverlayCaptureGuard<'_> {
     }
 }
 
+fn decode_base_tray_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let bytes = include_bytes!("../icons/32x32.png");
+    let decoder = png::Decoder::new(std::io::Cursor::new(&bytes[..]));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for px in data.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some((rgba, info.width, info.height))
+}
+
+fn build_tray_icon_for_state(mode: TrayRecordingState) -> Option<Image<'static>> {
+    let (mut rgba, w, h) = decode_base_tray_icon_rgba()?;
+    if mode == TrayRecordingState::Idle {
+        return Some(Image::new_owned(rgba, w, h));
+    }
+
+    // 在右下角绘制高对比状态徽章（录制中：鲜红圆点+白环；已暂停：琥珀圆点+双竖杠）
+    let cx = (w as f32) * 0.72;
+    let cy = (h as f32) * 0.72;
+    let outer_r = (w as f32) * 0.27;
+    let inner_r = (w as f32) * 0.21;
+
+    let badge_rgb = match mode {
+        TrayRecordingState::Recording => [244u8, 63, 94], // #F43F5E
+        TrayRecordingState::Paused => [245u8, 158, 11],   // #F59E0B
+        TrayRecordingState::Idle => [0u8, 0, 0],
+    };
+
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = ((y * w + x) * 4) as usize;
+            if dist <= inner_r {
+                let mut color = badge_rgb;
+                if mode == TrayRecordingState::Paused {
+                    let in_bar_y = dy.abs() <= inner_r * 0.48;
+                    let in_left_bar = dx >= -inner_r * 0.46 && dx <= -inner_r * 0.14;
+                    let in_right_bar = dx >= inner_r * 0.14 && dx <= inner_r * 0.46;
+                    if in_bar_y && (in_left_bar || in_right_bar) {
+                        color = [255, 255, 255];
+                    }
+                }
+                rgba[idx] = color[0];
+                rgba[idx + 1] = color[1];
+                rgba[idx + 2] = color[2];
+                rgba[idx + 3] = 255;
+            } else if dist <= outer_r {
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+
+    Some(Image::new_owned(rgba, w, h))
+}
+
+fn update_tray_recording_state(app: &AppHandle, mode: TrayRecordingState) {
+    let state = app.state::<AppNativeState>();
+    let pause_key = state
+        .applied_shortcut_cfg
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| c.pause_recording.clone()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "F8".into());
+
+    let is_active = mode != TrayRecordingState::Idle;
+    let is_paused = mode == TrayRecordingState::Paused;
+
+    state.recording_active.store(is_active, Ordering::Release);
+    state.recording_paused.store(is_paused, Ordering::Release);
+    state.backend.set_recording_hook_active(is_active);
+
+    if let Ok(g) = state.tray_capture_item.lock() {
+        if let Some(ref item) = *g {
+            let _ = item.set_enabled(!is_active);
+        }
+    }
+    if let Ok(g) = state.tray_record_item.lock() {
+        if let Some(ref item) = *g {
+            let _ = item.set_enabled(!is_active);
+        }
+    }
+    if let Ok(g) = state.tray_pause_item.lock() {
+        if let Some(ref item) = *g {
+            let label = if is_paused {
+                format!("继续录制 ({pause_key})")
+            } else {
+                format!("暂停录制 ({pause_key})")
+            };
+            let _ = item.set_text(&label);
+            let _ = item.set_enabled(is_active);
+        }
+    }
+    if let Ok(g) = state.tray_stop_item.lock() {
+        if let Some(ref item) = *g {
+            let _ = item.set_enabled(is_active);
+        }
+    }
+
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = app_ui.tray_by_id("main-tray") {
+            if let Some(icon) = build_tray_icon_for_state(mode) {
+                let _ = tray.set_icon(Some(icon));
+            }
+            let tip = match mode {
+                TrayRecordingState::Idle => "SnapLite — 按 F1 截图 · 右键打开菜单".to_string(),
+                TrayRecordingState::Recording => {
+                    format!("SnapLite — 正在录制中 · {pause_key} 暂停/继续 · 右键停止")
+                }
+                TrayRecordingState::Paused => {
+                    format!("SnapLite — 录制已暂停 · {pause_key} 继续 · 右键停止")
+                }
+            };
+            let _ = tray.set_tooltip(Some(&tip));
+        }
+    });
+}
+
 fn emit_stop_active_recording(app: &AppHandle) {
     let _ = app.emit("snaplite://stop-recording", ());
     let app_ui = app.clone();
@@ -300,6 +462,19 @@ fn emit_stop_active_recording(app: &AppHandle) {
             let _ = overlay.emit("snaplite://stop-recording", ());
             let _ = overlay.eval(
                 "window.dispatchEvent(new CustomEvent('snaplite:stop-recording'));",
+            );
+        }
+    });
+}
+
+fn emit_toggle_pause_recording(app: &AppHandle) {
+    let _ = app.emit("snaplite://toggle-pause-recording", ());
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(overlay) = app_ui.get_webview_window("capture-overlay") {
+            let _ = overlay.emit("snaplite://toggle-pause-recording", ());
+            let _ = overlay.eval(
+                "window.dispatchEvent(new CustomEvent('snaplite:toggle-pause-recording'));",
             );
         }
     });
@@ -322,22 +497,26 @@ fn present_overlay_on_main_thread(app: &AppHandle) {
     if let Some(overlay) = app.get_webview_window("capture-overlay") {
         let _ = overlay.set_ignore_cursor_events(false);
         let _ = overlay.set_always_on_top(true);
-        if bounds.width > 0 && bounds.height > 0 {
-            let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(
-                bounds.x, bounds.y,
-            )));
-            let _ = overlay.set_size(Size::Physical(PhysicalSize::new(
-                bounds.width,
-                bounds.height,
-            )));
-        }
-        let _ = overlay.show();
 
         #[cfg(target_os = "windows")]
         if let Ok(raw) = overlay.hwnd() {
             ui_state
                 .backend
                 .activate_overlay_window(raw.0 as isize, bounds);
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            if bounds.width > 0 && bounds.height > 0 {
+                let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(
+                    bounds.x, bounds.y,
+                )));
+                let _ = overlay.set_size(Size::Physical(PhysicalSize::new(
+                    bounds.width,
+                    bounds.height,
+                )));
+            }
+            let _ = overlay.show();
         }
 
         let _ = overlay.set_focus();
@@ -368,15 +547,18 @@ pub fn dispatch_global_shortcut_action(app: &AppHandle, action: NativeShortcutAc
         return;
     }
 
-    // 若当前正在进行静默选框录制（MP4/GIF）：按录制快捷键（默认 F2）立即停止并完成当前录制
+    // 录制进行中：暂停键（默认 F8）切换暂停/继续；若额外配置了录制键也可一键停止
     if state.recording_active.load(Ordering::Acquire) {
         match action {
+            NativeShortcutAction::PauseRecording => {
+                emit_toggle_pause_recording(app);
+                return;
+            }
             NativeShortcutAction::StartRegionRecord => {
                 emit_stop_active_recording(app);
                 return;
             }
             NativeShortcutAction::StartCapture => {
-                // 录制进行中不弹出全屏截图遮罩，避免干扰正在录制的区域
                 return;
             }
             NativeShortcutAction::QuickPinClipboard => {
@@ -392,6 +574,7 @@ pub fn dispatch_global_shortcut_action(app: &AppHandle, action: NativeShortcutAc
 
     match action {
         NativeShortcutAction::StartCapture => trigger_warm_capture_overlay(app, "capture"),
+        NativeShortcutAction::PauseRecording => {}
         NativeShortcutAction::StartRegionRecord => trigger_warm_capture_overlay(app, "record"),
         NativeShortcutAction::QuickPinClipboard => trigger_quick_pin_action(app),
         NativeShortcutAction::TogglePinsVisibility => trigger_toggle_pins_action(app),
@@ -508,12 +691,12 @@ pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
                 let _ = app_ui.emit("snaplite://overlay-activate", intent_for_js);
             });
 
-            // 90ms 兜底保护：若冷启动首帧前端尚未回调 present_prepared_overlay，自动兜底置顶显示
+            // 600ms 兜底保护：等待首帧截图完成解码并绘制上 Canvas（双 rAF）后再显示，彻底消除首次按 F1 闪黑/闪底色
             let app_fallback = app_worker.clone();
             let _ = thread::Builder::new()
                 .name("snaplite-overlay-present-fallback".into())
                 .spawn(move || {
-                    thread::sleep(Duration::from_millis(90));
+                    thread::sleep(Duration::from_millis(600));
                     let st = app_fallback.state::<AppNativeState>();
                     if st.overlay_present_seq.load(Ordering::Acquire) != seq {
                         return;
@@ -594,6 +777,7 @@ fn close_pin(pin_id: String, state: State<'_, AppNativeState>) -> Result<(), Str
 
 #[tauri::command]
 fn start_recording(
+    app: AppHandle,
     options: StartRecordingOptions,
     state: State<'_, AppNativeState>,
 ) -> Result<RecordingStarted, String> {
@@ -601,36 +785,69 @@ fn start_recording(
         .backend
         .start_recording(options)
         .map_err(|e| e.to_string())?;
-    state.recording_active.store(true, Ordering::Release);
+    update_tray_recording_state(&app, TrayRecordingState::Recording);
     Ok(started)
 }
 
 #[tauri::command]
-fn pause_recording(session_id: String, state: State<'_, AppNativeState>) -> Result<(), String> {
+fn pause_recording(
+    app: AppHandle,
+    session_id: String,
+    state: State<'_, AppNativeState>,
+) -> Result<(), String> {
     state
         .backend
         .pause_recording(&session_id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    update_tray_recording_state(&app, TrayRecordingState::Paused);
+    Ok(())
 }
 
 #[tauri::command]
-fn resume_recording(session_id: String, state: State<'_, AppNativeState>) -> Result<(), String> {
+fn resume_recording(
+    app: AppHandle,
+    session_id: String,
+    state: State<'_, AppNativeState>,
+) -> Result<(), String> {
     state
         .backend
         .resume_recording(&session_id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    update_tray_recording_state(&app, TrayRecordingState::Recording);
+    Ok(())
 }
 
 #[tauri::command]
 fn stop_recording(
+    app: AppHandle,
     session_id: String,
     state: State<'_, AppNativeState>,
 ) -> Result<RecordingSummary, String> {
-    state.recording_active.store(false, Ordering::Release);
-    state
+    let result = state
         .backend
         .stop_recording(&session_id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    update_tray_recording_state(&app, TrayRecordingState::Idle);
+    result
+}
+
+#[tauri::command]
+fn notify_recording_status(
+    title: String,
+    subtitle: String,
+    duration_ms: Option<u32>,
+    open_path: Option<String>,
+    accent_kind: Option<String>,
+    state: State<'_, AppNativeState>,
+) -> Result<(), String> {
+    state.backend.show_native_notice(
+        &title,
+        &subtitle,
+        duration_ms.unwrap_or(4500),
+        open_path,
+        accent_kind.as_deref().unwrap_or("info"),
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -720,16 +937,17 @@ fn apply_global_shortcuts_on_main_thread(
 ) -> ShortcutRegistrationStatus {
     let state = app.state::<AppNativeState>();
 
-    // 同步更新无锁 Win32 WH_KEYBOARD_LL 低级键盘钩子绑定表（即使其他软件占用了 F1 的 RegisterHotKey 仍可在后台秒级响应）
+    // 同步更新无锁 Win32 WH_KEYBOARD_LL 低级键盘钩子绑定表（暂停键仅在录制进行中才拦截）
     let hook_status = state
         .backend
         .update_global_shortcut_hook(&NativeShortcutBindings {
             start_capture: map.start_capture.clone(),
+            pause_recording: map.pause_recording.clone(),
             start_region_record: map.start_region_record.clone(),
             quick_pin_clipboard: map.quick_pin_clipboard.clone(),
             toggle_pins_visibility: map.toggle_pins_visibility.clone(),
         })
-        .unwrap_or([false, false, false, false]);
+        .unwrap_or([false, false, false, false, false]);
 
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
@@ -997,13 +1215,27 @@ fn set_overlay_recording_pill_mode(
             if silent_hidden {
                 let _ = overlay.hide();
             } else if let Some(r) = pill_rect {
-                let _ = overlay.set_always_on_top(true);
-                let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(r.x, r.y)));
-                let _ = overlay.set_size(Size::Physical(PhysicalSize::new(
-                    r.width.max(120),
-                    r.height.max(32),
-                )));
-                let _ = overlay.show();
+                let target_w = r.width.max(120);
+                let target_h = r.height.max(32);
+                #[cfg(target_os = "windows")]
+                if let Ok(raw) = overlay.hwnd() {
+                    ui_state.backend.position_overlay_no_activate(
+                        raw.0 as isize,
+                        CaptureRect {
+                            x: r.x,
+                            y: r.y,
+                            width: target_w,
+                            height: target_h,
+                        },
+                    );
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = overlay.set_always_on_top(true);
+                    let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(r.x, r.y)));
+                    let _ = overlay.set_size(Size::Physical(PhysicalSize::new(target_w, target_h)));
+                    let _ = overlay.show();
+                }
             }
         } else {
             let full = ui_state
@@ -1083,10 +1315,25 @@ fn set_overlay_result_toast_mode(
                 let x = mon_pos.x + (mon_size.width as i32) - (phys_w as i32) - margin;
                 let y = mon_pos.y + margin;
 
-                let _ = overlay.set_always_on_top(true);
-                let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(x, y)));
-                let _ = overlay.set_size(Size::Physical(PhysicalSize::new(phys_w, phys_h)));
-                let _ = overlay.show();
+                #[cfg(target_os = "windows")]
+                if let Ok(raw) = overlay.hwnd() {
+                    ui_state.backend.position_overlay_no_activate(
+                        raw.0 as isize,
+                        CaptureRect {
+                            x,
+                            y,
+                            width: phys_w,
+                            height: phys_h,
+                        },
+                    );
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = overlay.set_always_on_top(true);
+                    let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+                    let _ = overlay.set_size(Size::Physical(PhysicalSize::new(phys_w, phys_h)));
+                    let _ = overlay.show();
+                }
             } else {
                 let _ = overlay.set_always_on_top(true);
                 let _ = overlay.show();
@@ -1154,10 +1401,14 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
 
     let capture_now = MenuItem::with_id(app, "capture_now", "立即截图 (F1)", true, None::<&str>)?;
     let record_now =
-        MenuItem::with_id(app, "record_now", "选框录制 MP4/GIF (F2)", true, None::<&str>)?;
-    let quick_pin = MenuItem::with_id(app, "quick_pin", "贴图剪贴板 (F3)", true, None::<&str>)?;
+        MenuItem::with_id(app, "record_now", "选框录制 MP4/GIF", true, None::<&str>)?;
+    let pause_resume_record =
+        MenuItem::with_id(app, "pause_resume_record", "暂停录制 (F8)", false, None::<&str>)?;
+    let stop_record = MenuItem::with_id(app, "stop_record", "停止录制", false, None::<&str>)?;
+    let quick_pin = MenuItem::with_id(app, "quick_pin", "贴图剪贴板", true, None::<&str>)?;
     let toggle_pins =
         MenuItem::with_id(app, "toggle_pins", "显示 / 隐藏所有贴图", true, None::<&str>)?;
+    let separator_rec = PredefinedMenuItem::separator(app)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let launch_at_login = CheckMenuItem::with_id(
         app,
@@ -1173,12 +1424,27 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     if let Ok(mut guard) = state.autostart_menu_item.lock() {
         *guard = Some(launch_at_login.clone());
     };
+    if let Ok(mut guard) = state.tray_capture_item.lock() {
+        *guard = Some(capture_now.clone());
+    };
+    if let Ok(mut guard) = state.tray_record_item.lock() {
+        *guard = Some(record_now.clone());
+    };
+    if let Ok(mut guard) = state.tray_pause_item.lock() {
+        *guard = Some(pause_resume_record.clone());
+    };
+    if let Ok(mut guard) = state.tray_stop_item.lock() {
+        *guard = Some(stop_record.clone());
+    };
 
     let menu = Menu::with_items(
         app,
         &[
             &capture_now,
             &record_now,
+            &pause_resume_record,
+            &stop_record,
+            &separator_rec,
             &quick_pin,
             &toggle_pins,
             &separator,
@@ -1188,44 +1454,35 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
         ],
     )?;
 
-    let tray_icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
+    let tray_icon = build_tray_icon_for_state(TrayRecordingState::Idle)
+        .unwrap_or(Image::from_bytes(include_bytes!("../icons/32x32.png"))?);
 
-    TrayIconBuilder::new()
+    TrayIconBuilder::with_id("main-tray")
         .icon(tray_icon)
-        .tooltip("SnapLite — 单击托盘或按 F1 截图 · 右键打开菜单")
+        .tooltip("SnapLite — 按 F1 截图 · 右键打开菜单")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_tray_icon_event(|tray, event| {
-            let should_trigger = matches!(
-                event,
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } | TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                }
-            );
-            if should_trigger {
-                let app_handle = tray.app_handle();
-                let st = app_handle.state::<AppNativeState>();
-                let now = now_epoch_ms();
-                let prev = st.last_tray_capture_ms.load(Ordering::Relaxed);
-                // 350ms 防抖保护：单击与双击左键均直接进入选区截图，且避免双击重复触发两次抓取
-                if now.saturating_sub(prev) >= 350 {
-                    st.last_tray_capture_ms.store(now, Ordering::Relaxed);
-                    if st.recording_active.load(Ordering::Acquire) {
-                        emit_stop_active_recording(app_handle);
-                    } else {
-                        trigger_warm_capture_overlay(app_handle, "capture");
-                    }
-                }
-            }
-        })
         .on_menu_event(|app_handle, event| match event.id.as_ref() {
             "capture_now" => trigger_warm_capture_overlay(app_handle, "capture"),
             "record_now" => trigger_warm_capture_overlay(app_handle, "record"),
+            "pause_resume_record" => {
+                if app_handle
+                    .state::<AppNativeState>()
+                    .recording_active
+                    .load(Ordering::Acquire)
+                {
+                    emit_toggle_pause_recording(app_handle);
+                }
+            }
+            "stop_record" => {
+                if app_handle
+                    .state::<AppNativeState>()
+                    .recording_active
+                    .load(Ordering::Acquire)
+                {
+                    emit_stop_active_recording(app_handle);
+                }
+            }
             "quick_pin" => trigger_quick_pin_action(app_handle),
             "toggle_pins" => trigger_toggle_pins_action(app_handle),
             "launch_at_login" => {
@@ -1266,6 +1523,39 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+fn initialize_default_autostart(app: &AppHandle, state: &AppNativeState) {
+    let flag_path = app
+        .path()
+        .app_config_dir()
+        .ok()
+        .map(|dir| dir.join("autostart_init.flag"));
+
+    let mut actual_enabled = state.backend.get_launch_at_login().unwrap_or(false);
+    if let Some(ref path) = flag_path {
+        if !path.exists() {
+            // 首次安装/运行：默认开启系统自启动并写入标记（后续尊重用户手动关闭）
+            if let Ok(ok) = state.backend.set_launch_at_login(true) {
+                actual_enabled = ok;
+            }
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(path, "1");
+        } else if actual_enabled {
+            // 已开启自启动时刷新一次当前 exe 路径（防止覆盖安装或移动目录后路径失效）
+            if let Ok(ok) = state.backend.set_launch_at_login(true) {
+                actual_enabled = ok;
+            }
+        }
+    }
+
+    if let Ok(guard) = state.autostart_menu_item.lock() {
+        if let Some(ref item) = *guard {
+            let _ = item.set_checked(actual_enabled);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let native_state = AppNativeState {
@@ -1274,10 +1564,10 @@ pub fn run() {
         pins_visible: AtomicBool::new(true),
         shortcut_recording_paused: AtomicBool::new(false),
         recording_active: AtomicBool::new(false),
+        recording_paused: AtomicBool::new(false),
         overlay_capturing: AtomicBool::new(false),
         ignore_shortcuts_until_ms: AtomicU64::new(0),
         overlay_present_seq: AtomicU64::new(0),
-        last_tray_capture_ms: AtomicU64::new(0),
         last_shortcut_dispatch: Mutex::new((None, 0)),
         active_shortcuts: Mutex::new(RegisteredShortcuts::default()),
         applied_shortcut_cfg: Mutex::new(None),
@@ -1288,6 +1578,10 @@ pub fn run() {
         prepared_overlay: Mutex::new(None),
         last_overlay_full_bounds: Mutex::new(None),
         autostart_menu_item: Mutex::new(None),
+        tray_capture_item: Mutex::new(None),
+        tray_record_item: Mutex::new(None),
+        tray_pause_item: Mutex::new(None),
+        tray_stop_item: Mutex::new(None),
     };
 
     let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
@@ -1325,6 +1619,7 @@ pub fn run() {
             setup_system_tray(app.handle())?;
 
             let state = app.state::<AppNativeState>();
+            initialize_default_autostart(app.handle(), &state);
 
             // 预调整隐藏的 capture-overlay 为主显示器物理尺寸，并预先关闭 DWM 过渡动画以消除首次弹出抖动
             if let Some(overlay) = app.get_webview_window("capture-overlay") {
@@ -1360,9 +1655,14 @@ pub fn run() {
             let _ = apply_global_shortcuts_on_main_thread(app.handle(), &startup_cfg);
 
             // 启动静默进入系统托盘后弹出右下角无焦点抢占提示，让用户明确感知 SnapLite 已就绪
+            let pause_hint = if startup_cfg.pause_recording.trim().is_empty() {
+                "F8".to_string()
+            } else {
+                startup_cfg.pause_recording.clone()
+            };
             let startup_subtitle = format!(
-                "按 {} 截图 · {} 录制 · 右键托盘打开设置",
-                startup_cfg.start_capture, startup_cfg.start_region_record
+                "按 {} 截图 · 录制中 {} 暂停 · 右键托盘菜单",
+                startup_cfg.start_capture, pause_hint
             );
             state
                 .backend
@@ -1399,6 +1699,7 @@ pub fn run() {
             pause_recording,
             resume_recording,
             stop_recording,
+            notify_recording_status,
             copy_image_to_clipboard,
             get_launch_at_login,
             set_launch_at_login,

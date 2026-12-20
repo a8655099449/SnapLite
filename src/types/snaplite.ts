@@ -60,6 +60,7 @@ export interface RecordingResult {
 
 export interface ShortcutConfig {
   startCapture: string;
+  pauseRecording: string;
   quickPinClipboard: string;
   startRegionRecord: string;
   togglePinsVisibility: string;

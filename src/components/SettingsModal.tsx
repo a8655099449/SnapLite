@@ -75,27 +75,38 @@ interface SettingsModalProps {
 
 const FALLBACK_SHORTCUT_PRESETS: Record<keyof ShortcutConfig, string> = {
   startCapture: 'Alt+A',
-  startRegionRecord: 'Alt+R',
-  quickPinClipboard: 'Alt+Q',
-  togglePinsVisibility: 'Alt+Shift+Q',
+  pauseRecording: 'F8',
+  startRegionRecord: '',
+  quickPinClipboard: '',
+  togglePinsVisibility: '',
 };
+
+const OPTIONAL_SHORTCUT_KEYS: ReadonlySet<keyof ShortcutConfig> = new Set([
+  'startRegionRecord',
+  'quickPinClipboard',
+  'togglePinsVisibility',
+]);
 
 const SHORTCUT_LABELS: Record<keyof ShortcutConfig, { title: string; desc: string }> = {
   startCapture: {
     title: '启动选区截图与标注',
-    desc: '瞬时唤醒暖选区窗口，支持窗口自动吸附与放大镜取色',
+    desc: '唯一默认全局热键（F1），瞬时唤醒选区并可在工具栏直接切换录视频/GIF',
+  },
+  pauseRecording: {
+    title: '暂停 / 继续录制',
+    desc: '仅在录制进行中生效（默认 F8），平时绝不占用其他软件热键',
   },
   startRegionRecord: {
-    title: '启动选框录制 (MP4 / GIF)',
-    desc: '框选屏幕任意区域录制 H.264 视频或流式 GIF',
+    title: '独立选框录制快捷键（可选）',
+    desc: '默认留空避免占用系统热键；通常直接按 F1 后点击工具栏「录视频 / 录 GIF」即可',
   },
   quickPinClipboard: {
-    title: '快速贴图 (Pin)',
-    desc: '将剪贴板图像或最近选区直接钉在屏幕最顶层',
+    title: '快速贴图剪贴板（可选）',
+    desc: '默认留空避免占用 F3；如需全局快捷键贴图可按需绑定',
   },
   togglePinsVisibility: {
-    title: '显示 / 隐藏全部贴图',
-    desc: '临时隐藏或恢复当前桌面所有置顶贴图浮窗',
+    title: '显示 / 隐藏全部贴图（可选）',
+    desc: '默认留空避免占用 Shift+F3；如需一键显隐贴图可按需绑定',
   },
 };
 
@@ -504,7 +515,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onClick={() => void applyAndRegisterShortcuts(FALLBACK_SHORTCUT_PRESETS)}
                         className="shrink-0 rounded-md bg-amber-600 px-2.5 py-1 font-medium text-white hover:bg-amber-500"
                       >
-                        一键切换为 Alt+A / Alt+R 组合
+                        一键切换为 Alt+A 组合
                       </button>
                     </div>
                   )}
@@ -550,35 +561,57 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             )}
                           </div>
 
-                          <button
-                            type="button"
-                            aria-label={`修改快捷键 ${info.title}`}
-                            onClick={() => {
-                              if (recordingShortcutKey === key) {
-                                shortcutCaptureLockActive = false;
-                                shortcutCaptureCooldownUntil = Date.now() + 500;
-                                setRecordingShortcutKey(null);
-                                void captureBridge.setShortcutRecording(false);
-                              } else {
-                                shortcutCaptureLockActive = true;
-                                shortcutCaptureCooldownUntil = Date.now() + 1200;
-                                void captureBridge.setShortcutRecording(true);
-                                setRecordingShortcutKey(key);
-                              }
-                            }}
-                            className={`flex min-w-[116px] shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold whitespace-nowrap transition-colors ${
-                              isRecording
-                                ? 'border-sky-500 bg-sky-500/10 text-sky-600 dark:text-sky-300'
-                                : conflictKeys || osError
-                                  ? 'border-amber-500 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                                  : 'border-slate-300 bg-slate-50 text-slate-800 hover:border-slate-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
-                            }`}
-                          >
-                            <Keyboard className="h-3.5 w-3.5 opacity-70" />
-                            <span>
-                              {isRecording ? '请按键 (Esc取消)' : settings.shortcuts[key]}
-                            </span>
-                          </button>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {OPTIONAL_SHORTCUT_KEYS.has(key) && settings.shortcuts[key] && !isRecording && (
+                              <button
+                                type="button"
+                                aria-label={`清除快捷键 ${info.title}`}
+                                title="清除该可选快捷键"
+                                onClick={() =>
+                                  void applyAndRegisterShortcuts({
+                                    ...settings.shortcuts,
+                                    [key]: '',
+                                  })
+                                }
+                                className="rounded-md px-2 py-1 text-[11px] text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                              >
+                                清除
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              aria-label={`修改快捷键 ${info.title}`}
+                              onClick={() => {
+                                if (recordingShortcutKey === key) {
+                                  shortcutCaptureLockActive = false;
+                                  shortcutCaptureCooldownUntil = Date.now() + 500;
+                                  setRecordingShortcutKey(null);
+                                  void captureBridge.setShortcutRecording(false);
+                                } else {
+                                  shortcutCaptureLockActive = true;
+                                  shortcutCaptureCooldownUntil = Date.now() + 1200;
+                                  void captureBridge.setShortcutRecording(true);
+                                  setRecordingShortcutKey(key);
+                                }
+                              }}
+                              className={`flex min-w-[116px] shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold whitespace-nowrap transition-colors ${
+                                isRecording
+                                  ? 'border-sky-500 bg-sky-500/10 text-sky-600 dark:text-sky-300'
+                                  : conflictKeys || osError
+                                    ? 'border-amber-500 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                    : !settings.shortcuts[key]
+                                      ? 'border-dashed border-slate-300 bg-transparent text-slate-400 hover:border-slate-400 dark:border-slate-700 dark:text-slate-500'
+                                      : 'border-slate-300 bg-slate-50 text-slate-800 hover:border-slate-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
+                              }`}
+                            >
+                              <Keyboard className="h-3.5 w-3.5 opacity-70" />
+                              <span>
+                                {isRecording
+                                  ? '请按键 (Esc取消)'
+                                  : settings.shortcuts[key] || '未设置（可选）'}
+                              </span>
+                            </button>
+                          </div>
                         </div>
                       );
                     })}

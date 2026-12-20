@@ -254,13 +254,14 @@ export default function App() {
   useEffect(() => {
     if (isDesktopRuntime || startupNoticeShownRef.current) return;
     startupNoticeShownRef.current = true;
+    const pauseHint = settings.shortcuts.pauseRecording || 'F8';
     showToast(
-      `SnapLite 已在托盘就绪 · 按 ${settings.shortcuts.startCapture} 截图 · ${settings.shortcuts.startRegionRecord} 录制`
+      `SnapLite 已在托盘就绪 · 按 ${settings.shortcuts.startCapture} 截图 · 录制中 ${pauseHint} 暂停`
     );
   }, [
     isDesktopRuntime,
     settings.shortcuts.startCapture,
-    settings.shortcuts.startRegionRecord,
+    settings.shortcuts.pauseRecording,
     showToast,
   ]);
 
@@ -289,7 +290,6 @@ export default function App() {
       ctx.save();
       ctx.scale(dpr, dpr);
       if (customScreenFrame) {
-        ctx.clearRect(0, 0, vw, vh);
         ctx.drawImage(customScreenFrame, 0, 0, vw, vh);
       } else if (!isDesktopRuntime) {
         renderSimulatedDesktopToCanvas(ctx, {
@@ -343,6 +343,7 @@ export default function App() {
         ? []
         : await captureBridge.listCapturableWindows();
       setCapturableWindows(wins);
+      setRecordingResult(null);
       setSettingsModal((prev) => ({ ...prev, open: false }));
       setCaptureOverlayState({ open: true, intent });
     },
@@ -361,6 +362,10 @@ export default function App() {
         setSettings(loadPersistedSettings());
         const prepared = await captureBridge.consumePreparedOverlay();
         if (!prepared) return;
+
+        // 清理上一次录制遗留的结果卡片状态，确保连续录制/截图不串态
+        setRecordingResult(null);
+        setRecordingState(null);
 
         const originX = prepared.frame.originX ?? 0;
         const originY = prepared.frame.originY ?? 0;
@@ -393,13 +398,16 @@ export default function App() {
             const curDpr = window.devicePixelRatio || 1;
             const vw = window.innerWidth;
             const vh = window.innerHeight;
-            canvas.width = Math.max(1, Math.round(vw * curDpr));
-            canvas.height = Math.max(1, Math.round(vh * curDpr));
+            const targetW = Math.max(1, Math.round(vw * curDpr));
+            const targetH = Math.max(1, Math.round(vh * curDpr));
+            if (canvas.width !== targetW || canvas.height !== targetH) {
+              canvas.width = targetW;
+              canvas.height = targetH;
+            }
             const ctx = canvas.getContext('2d', { willReadFrequently: true });
             if (ctx) {
               ctx.save();
               ctx.scale(curDpr, curDpr);
-              ctx.clearRect(0, 0, vw, vh);
               ctx.drawImage(img, 0, 0, vw, vh);
               ctx.restore();
             }
@@ -410,9 +418,11 @@ export default function App() {
             open: true,
             intent: prepared.intent === 'record' ? 'record' : fallbackIntent,
           });
-          // 等首帧快照完整绘制到 Canvas 后再通知原生窗口无动画瞬时显形，彻底杜绝打开选区时的画面跳动/闪烁
+          // 等待双帧合成（确保首帧位图与覆盖层 UI 已提交到 WebView2 合成器）再瞬时显形，彻底消除首次按 F1 闪烁
           window.requestAnimationFrame(() => {
-            void captureBridge.presentPreparedOverlay();
+            window.requestAnimationFrame(() => {
+              void captureBridge.presentPreparedOverlay();
+            });
           });
         };
         img.src = prepared.frame.dataUrl;
@@ -703,8 +713,22 @@ export default function App() {
               }
             : null
         );
-        if (stateSnapshot.silentHidden && !isDesktopRuntime) {
-          showToast(`已进入静默录制，随时按 ${settings.shortcuts.startRegionRecord} 结束录制`);
+        const pauseKey = settings.shortcuts.pauseRecording || 'F8';
+        if (stateSnapshot.silentHidden) {
+          if (isDesktopRuntime) {
+            void captureBridge.notifyRecordingStatus({
+              title: '已开始静默录制',
+              subtitle: `托盘已切红点 · ${pauseKey} 暂停/继续 · 右键托盘停止`,
+              durationMs: 2800,
+              accentKind: 'recording',
+            });
+          } else {
+            showToast(`已开始静默录制，按 ${pauseKey} 暂停/继续，或点击右下角停止`);
+          }
+        } else if (!isDesktopRuntime) {
+          showToast(
+            `正在录制 ${stateSnapshot.mode.toUpperCase()}${stateSnapshot.recordAudio ? '（含声音）' : ''} · 按 ${pauseKey} 暂停/继续`
+          );
         }
       } catch (err) {
         setRecordingState(null);
@@ -723,7 +747,7 @@ export default function App() {
       settings.videoSaveDir,
       settings.defaultSaveDir,
       settings.mp4BitratePreset,
-      settings.shortcuts.startRegionRecord,
+      settings.shortcuts.pauseRecording,
       showToast,
     ]
   );
@@ -743,18 +767,28 @@ export default function App() {
         silentHidden: nextSilent,
       });
     }
-    if (nextSilent && !isOverlayWindow) {
-      showToast(
-        recordingState.phase === 'recording'
-          ? `已切换为静默无打扰录制，按 ${settings.shortcuts.startRegionRecord} 结束录制`
-          : `已开启纯静默模式，开录后按 ${settings.shortcuts.startRegionRecord} 即可停止`
-      );
+    const pauseKey = settings.shortcuts.pauseRecording || 'F8';
+    if (nextSilent) {
+      if (isOverlayWindow && (recordingState.phase === 'recording' || recordingState.phase === 'paused')) {
+        void captureBridge.notifyRecordingStatus({
+          title: '已切换为静默录制',
+          subtitle: `托盘已切红点 · ${pauseKey} 暂停/继续 · 右键托盘停止`,
+          durationMs: 2600,
+          accentKind: 'recording',
+        });
+      } else if (!isOverlayWindow) {
+        showToast(
+          recordingState.phase === 'recording' || recordingState.phase === 'paused'
+            ? `已切换为静默录制，按 ${pauseKey} 暂停/继续，或点击右下角停止`
+            : `已开启静默模式，开录后托盘将变为红点提示`
+        );
+      }
     }
   }, [
     recordingState,
     isOverlayWindow,
     computePhysicalRecordingPillRect,
-    settings.shortcuts.startRegionRecord,
+    settings.shortcuts.pauseRecording,
     showToast,
   ]);
 
@@ -805,6 +839,54 @@ export default function App() {
     return () => window.clearInterval(tick);
   }, [recordingState?.phase, recordingState?.sessionId]);
 
+  const pausingRecordingRef = useRef(false);
+  const handleTogglePauseRecording = useCallback(async () => {
+    if (
+      !recordingState?.sessionId ||
+      (recordingState.phase !== 'recording' && recordingState.phase !== 'paused') ||
+      pausingRecordingRef.current
+    ) {
+      return;
+    }
+    pausingRecordingRef.current = true;
+    const willPause = recordingState.phase === 'recording';
+    const pauseKey = settings.shortcuts.pauseRecording || 'F8';
+    try {
+      if (willPause) {
+        await captureBridge.pauseRecording(recordingState.sessionId);
+        setRecordingState((prev) => (prev ? { ...prev, phase: 'paused' } : null));
+        if (isDesktopRuntime && recordingState.silentHidden) {
+          void captureBridge.notifyRecordingStatus({
+            title: '录制已暂停',
+            subtitle: `按 ${pauseKey} 继续 · 右键托盘停止并保存`,
+            durationMs: 2200,
+            accentKind: 'info',
+          });
+        } else if (!isDesktopRuntime) {
+          showToast(`已暂停录制，按 ${pauseKey} 继续`);
+        }
+      } else {
+        await captureBridge.resumeRecording(recordingState.sessionId);
+        setRecordingState((prev) => (prev ? { ...prev, phase: 'recording' } : null));
+        if (isDesktopRuntime && recordingState.silentHidden) {
+          void captureBridge.notifyRecordingStatus({
+            title: '已继续录制',
+            subtitle: `托盘已恢复红点 · ${pauseKey} 暂停 · 右键托盘停止`,
+            durationMs: 2200,
+            accentKind: 'recording',
+          });
+        } else if (!isDesktopRuntime) {
+          showToast('已继续录制');
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(`切换暂停失败：${msg}`);
+    } finally {
+      pausingRecordingRef.current = false;
+    }
+  }, [recordingState, settings.shortcuts.pauseRecording, isDesktopRuntime, showToast]);
+
   const stoppingRecordingRef = useRef(false);
   const handleStopRecording = useCallback(async () => {
     if (!recordingState?.sessionId || stoppingRecordingRef.current) return;
@@ -814,7 +896,7 @@ export default function App() {
     try {
       const summary = await captureBridge.stopRecording(current.sessionId!);
       if (isOverlayWindow) {
-        // 录制完成后直接将覆盖层缩放到右上角轻量完成卡片（2s 自动关闭），不再弹全屏阻塞弹窗
+        // 录制完成后将覆盖层置顶缩放到右上角轻量完成卡片（5s 自动关闭），确保连续多次录制均可看到
         await captureBridge.setOverlayResultToastMode({
           active: true,
           width: RECORDING_RESULT_TOAST_WIDTH,
@@ -846,6 +928,15 @@ export default function App() {
       };
 
       setRecordingResult(fullResult);
+      if (isDesktopRuntime) {
+        void captureBridge.notifyRecordingStatus({
+          title: summary.format === 'gif' ? 'GIF 动图已保存' : 'MP4 视频已保存',
+          subtitle: '点击此处打开文件所在位置',
+          durationMs: 5000,
+          openPath: summary.filePath,
+          accentKind: 'success',
+        });
+      }
       appendHistory({
         id: `hist_${Date.now()}_${seq}`,
         kind: summary.format,
@@ -869,31 +960,56 @@ export default function App() {
     } finally {
       stoppingRecordingRef.current = false;
     }
-  }, [recordingState, isOverlayWindow, settings.namingTemplate, appendHistory, showToast]);
+  }, [recordingState, isOverlayWindow, isDesktopRuntime, settings.namingTemplate, appendHistory, showToast]);
 
-  // 监听原生全局录制热键（默认 F2）与托盘左键单击发来的停止录制信号
+  const handleCloseRecordingResult = useCallback(() => {
+    setRecordingResult(null);
+    if (isOverlayWindow) {
+      void captureBridge.setOverlayResultToastMode({ active: false });
+      void captureBridge.hideCaptureOverlay();
+    }
+  }, [isOverlayWindow]);
+
+  // 监听原生托盘右键菜单与 F8 暂停键发来的暂停/停止录制信号
   const stopRecordingHandlerRef = useRef(handleStopRecording);
   useEffect(() => {
     stopRecordingHandlerRef.current = handleStopRecording;
   }, [handleStopRecording]);
+
+  const pauseRecordingHandlerRef = useRef(handleTogglePauseRecording);
+  useEffect(() => {
+    pauseRecordingHandlerRef.current = handleTogglePauseRecording;
+  }, [handleTogglePauseRecording]);
 
   useEffect(() => {
     if (!isDesktopRuntime) return;
     const onDomStop = () => {
       void stopRecordingHandlerRef.current();
     };
+    const onDomPause = () => {
+      void pauseRecordingHandlerRef.current();
+    };
     window.addEventListener('snaplite:stop-recording', onDomStop);
+    window.addEventListener('snaplite:toggle-pause-recording', onDomPause);
 
-    let unlisten: (() => void) | null = null;
+    let unlistenStop: (() => void) | null = null;
+    let unlistenPause: (() => void) | null = null;
     void listenTauriEvent('snaplite://stop-recording', () => {
       void stopRecordingHandlerRef.current();
     }).then((fn) => {
-      unlisten = fn;
+      unlistenStop = fn;
+    });
+    void listenTauriEvent('snaplite://toggle-pause-recording', () => {
+      void pauseRecordingHandlerRef.current();
+    }).then((fn) => {
+      unlistenPause = fn;
     });
 
     return () => {
       window.removeEventListener('snaplite:stop-recording', onDomStop);
-      unlisten?.();
+      window.removeEventListener('snaplite:toggle-pause-recording', onDomPause);
+      unlistenStop?.();
+      unlistenPause?.();
     };
   }, [isDesktopRuntime]);
 
@@ -966,9 +1082,20 @@ export default function App() {
           target.isContentEditable);
       if (inEditable) return;
 
-      // 正在录制中再次按下录制热键（默认 F2）：直接停止并完成录制（支持零 UI 静默录制快捷键结束）
+      // 正在录制中按暂停热键（默认 F8）：切换暂停 / 继续
       if (
         recordingState?.sessionId &&
+        matchesShortcut(e, settings.shortcuts.pauseRecording || 'F8')
+      ) {
+        e.preventDefault();
+        void handleTogglePauseRecording();
+        return;
+      }
+
+      // 若用户额外配置了独立录制快捷键：录制进行中再次按下可直接停止并完成录制
+      if (
+        recordingState?.sessionId &&
+        settings.shortcuts.startRegionRecord &&
         matchesShortcut(e, settings.shortcuts.startRegionRecord)
       ) {
         e.preventDefault();
@@ -1032,6 +1159,7 @@ export default function App() {
     isDesktopRuntime,
     captureOverlayState.open,
     recordingState,
+    handleTogglePauseRecording,
     handleStopRecording,
     settings.shortcuts,
     openCaptureOverlay,
@@ -1249,7 +1377,10 @@ export default function App() {
               className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium whitespace-nowrap hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <Video className="h-3.5 w-3.5 text-emerald-500" />
-              <span>录 MP4 / GIF ({settings.shortcuts.startRegionRecord})</span>
+              <span>
+                录 MP4 / GIF
+                {settings.shortcuts.startRegionRecord ? ` (${settings.shortcuts.startRegionRecord})` : ''}
+              </span>
             </button>
 
             <button
@@ -1265,7 +1396,10 @@ export default function App() {
               className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium whitespace-nowrap hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <Pin className="h-3.5 w-3.5 text-amber-500" />
-              <span>一键贴图 ({settings.shortcuts.quickPinClipboard})</span>
+              <span>
+                一键贴图
+                {settings.shortcuts.quickPinClipboard ? ` (${settings.shortcuts.quickPinClipboard})` : ''}
+              </span>
             </button>
 
             {pins.length > 0 && (
@@ -1429,7 +1563,7 @@ export default function App() {
         />
       )}
 
-      {/* 5. 选框录制（MP4 / GIF）极简静默控制条（支持零 UI 纯静默录制与 F2 快捷键停止） */}
+      {/* 5. 选框录制（MP4 / GIF）极简控制条（支持静默隐藏、F8 暂停/继续与托盘状态联动） */}
       {recordingState && (
         <RecordingOverlay
           mode={recordingState.mode}
@@ -1443,6 +1577,7 @@ export default function App() {
           recordAudio={recordingState.recordAudio}
           silentHidden={recordingState.silentHidden}
           stopShortcutLabel={settings.shortcuts.startRegionRecord}
+          pauseShortcutLabel={settings.shortcuts.pauseRecording || 'F8'}
           isDesktopOverlay={isOverlayWindow}
           onChangeMode={(mode) =>
             setRecordingState((prev) =>
@@ -1472,24 +1607,19 @@ export default function App() {
             )
           }
           onToggleSilentHidden={handleToggleSilentHidden}
+          onTogglePause={() => void handleTogglePauseRecording()}
           onStartNow={handleStartRecordingClick}
           onStop={() => void handleStopRecording()}
           onDiscard={() => void handleDiscardRecording()}
         />
       )}
 
-      {/* 6. 录制完成右上角轻量提示卡（2s 自动关闭，支持一键打开文件所在位置） */}
+      {/* 6. 录制完成右上角轻量提示卡（5s 自动关闭，支持一键打开文件所在位置） */}
       {recordingResult && (
         <RecordingResultModal
           result={recordingResult}
           isDesktopOverlay={isOverlayWindow}
-          onClose={() => {
-            setRecordingResult(null);
-            if (isOverlayWindow) {
-              void captureBridge.setOverlayResultToastMode({ active: false });
-              void captureBridge.hideCaptureOverlay();
-            }
-          }}
+          onClose={handleCloseRecordingResult}
           onCopyPath={(filePath) => {
             void navigator.clipboard?.writeText?.(filePath).catch(() => {});
             showToast(`已复制文件路径：${filePath}`);

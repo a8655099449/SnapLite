@@ -832,4 +832,22 @@ export const captureBridge = {
     await invoke<void>('open_in_folder', { filePath });
     return true;
   },
+
+  async notifyRecordingStatus(params: {
+    title: string;
+    subtitle: string;
+    durationMs?: number;
+    openPath?: string;
+    accentKind?: 'recording' | 'success' | 'info';
+  }): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    await invoke<void>('notify_recording_status', {
+      title: params.title,
+      subtitle: params.subtitle,
+      durationMs: params.durationMs ?? 4500,
+      openPath: params.openPath ?? null,
+      accentKind: params.accentKind ?? 'info',
+    });
+  },
 };
