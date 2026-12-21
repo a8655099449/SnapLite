@@ -48,3 +48,17 @@ cargo tauri build
 
 仓库已内置 [`.github/workflows/release-tauri.yml`](.github/workflows/release-tauri.yml)：
 - 推送代码到 `main` 分支（或手动点击 **Run workflow**）即可自动编译 Windows `.exe` / `.msi` 安装包、读取 `docs/releases/v<当前>.md` 发布 GitHub Release，并在发布成功后按逢 10 进 1 规则自动归档 `CHANGELOG.md`、推进下一开发版本号并预建下一版更新记录模板。
+
+---
+
+## Rust / 桌面端改动校验规范
+
+修改 `src-tauri/` 代码后、提交或打包前请先运行：
+
+```bash
+npm run lint
+npm run check:rust
+npm test
+```
+
+详细检查项与约定见 [`docs/rust-check-standard.md`](docs/rust-check-standard.md)。

@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/core.test.ts scripts/bump-version.test.ts",
+    "check:rust": "node scripts/check-rust-static.mjs",
+    "test": "tsx --test src/utils/core.test.ts scripts/bump-version.test.ts scripts/check-rust-static.test.ts",
     "icons:tauri": "node scripts/generate-tauri-icons.mjs"
   },
   "dependencies": {

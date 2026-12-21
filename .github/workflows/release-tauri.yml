@@ -59,6 +59,7 @@ jobs:
           npm install --no-audit --no-fund
           node scripts/generate-tauri-icons.mjs
           npm run lint
+          npm run check:rust
           npm test
 
       - name: Install prebuilt Tauri CLI v2
