@@ -720,3 +720,468 @@ pub fn translate_with_installed_pack(
         translations: parsed.translations,
     })
 }
+
+// ============================================================================
+// 免密钥多源神经机器翻译桥接（参考 Snow Shot FreeTranslation 架构，零 API Key、零 CORS 限制）
+// 优先级：Microsoft Edge 神经翻译（国内直连） -> 腾讯交互翻译 TranSmart（国内直连）
+//         -> Google GTX 神经翻译 -> 有道网页翻译 -> MyMemory（带配额告警过滤）
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeOnlineTranslateResult {
+    pub source_lang: String,
+    pub target_lang: String,
+    pub translations: Vec<String>,
+    pub provider: String,
+}
+
+static EDGE_AUTH_TOKEN_CACHE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+fn url_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for b in input.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{:02X}", b));
+            }
+        }
+    }
+    out
+}
+
+fn normalize_edge_target_lang(target: &str) -> &'static str {
+    let low = target.trim().to_ascii_lowercase();
+    if low.starts_with("zh-hant") || low.starts_with("zh-tw") || low.starts_with("zh-hk") {
+        "zh-Hant"
+    } else if low.starts_with("zh") {
+        "zh-Hans"
+    } else if low.starts_with("ja") {
+        "ja"
+    } else if low.starts_with("ko") {
+        "ko"
+    } else {
+        "en"
+    }
+}
+
+fn normalize_transmart_lang(lang: &str) -> &'static str {
+    let low = lang.trim().to_ascii_lowercase();
+    if low.starts_with("zh") {
+        "zh"
+    } else if low.starts_with("ja") {
+        "ja"
+    } else if low.starts_with("ko") {
+        "ko"
+    } else {
+        "en"
+    }
+}
+
+fn normalize_gtx_target_lang(target: &str) -> &'static str {
+    let low = target.trim().to_ascii_lowercase();
+    if low.starts_with("zh-hant") || low.starts_with("zh-tw") || low.starts_with("zh-hk") {
+        "zh-TW"
+    } else if low.starts_with("zh") {
+        "zh-CN"
+    } else if low.starts_with("ja") {
+        "ja"
+    } else if low.starts_with("ko") {
+        "ko"
+    } else {
+        "en"
+    }
+}
+
+fn run_curl_request(args: &[String], stdin_body: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "windows")]
+    let curl_bin = "curl.exe";
+    #[cfg(not(target_os = "windows"))]
+    let curl_bin = "curl";
+
+    let mut cmd = Command::new(curl_bin);
+    cmd.args(args)
+        .stdin(if stdin_body.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法调用系统网络组件 curl: {e}"))?;
+
+    if let Some(body) = stdin_body {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(body);
+        }
+    }
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("等待翻译网络响应失败: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("HTTP 请求失败 (code {:?})", out.status.code()));
+    }
+    Ok(out.stdout)
+}
+
+fn fetch_edge_auth_token() -> Result<String, String> {
+    if let Ok(guard) = EDGE_AUTH_TOKEN_CACHE.lock() {
+        if let Some((ref tok, fetched_at)) = *guard {
+            if fetched_at.elapsed() < Duration::from_secs(420) {
+                return Ok(tok.clone());
+            }
+        }
+    }
+
+    let args = vec![
+        "-fsSL".into(),
+        "--connect-timeout".into(),
+        "3".into(),
+        "--max-time".into(),
+        "5".into(),
+        "-A".into(),
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0".into(),
+        "https://edge.microsoft.com/translate/auth".into(),
+    ];
+    let bytes = run_curl_request(&args, None)?;
+    let token = String::from_utf8_lossy(&bytes).trim().to_string();
+    if token.len() < 32 || token.starts_with('<') || token.matches('.').count() < 2 {
+        return Err("Edge 翻译鉴权令牌无效".into());
+    }
+
+    if let Ok(mut guard) = EDGE_AUTH_TOKEN_CACHE.lock() {
+        *guard = Some((token.clone(), Instant::now()));
+    }
+    Ok(token)
+}
+
+fn try_translate_via_edge(
+    source_lang: &str,
+    target_lang: &str,
+    texts: &[String],
+) -> Result<FreeOnlineTranslateResult, String> {
+    let token = fetch_edge_auth_token()?;
+    let to_code = normalize_edge_target_lang(target_lang);
+    let url = format!(
+        "https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to={to_code}"
+    );
+    let payload_items: Vec<serde_json::Value> = texts
+        .iter()
+        .map(|t| serde_json::json!({ "Text": t }))
+        .collect();
+    let body = serde_json::to_vec(&payload_items).map_err(|e| e.to_string())?;
+
+    let args = vec![
+        "-fsSL".into(),
+        "--connect-timeout".into(),
+        "3".into(),
+        "--max-time".into(),
+        "6".into(),
+        "-X".into(),
+        "POST".into(),
+        "-H".into(),
+        format!("Authorization: Bearer {token}"),
+        "-H".into(),
+        "Content-Type: application/json; charset=UTF-8".into(),
+        "--data-binary".into(),
+        "@-".into(),
+        url,
+    ];
+    let resp_bytes = run_curl_request(&args, Some(&body))?;
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&resp_bytes).map_err(|e| format!("Edge JSON 解析失败: {e}"))?;
+    let arr = parsed
+        .as_array()
+        .ok_or_else(|| "Edge 返回结构非数组".to_string())?;
+    if arr.len() != texts.len() {
+        return Err("Edge 返回条目数不匹配".into());
+    }
+
+    let mut translations = Vec::with_capacity(texts.len());
+    let mut detected_src = source_lang.to_string();
+    for (idx, item) in arr.iter().enumerate() {
+        if idx == 0 {
+            if let Some(det) = item
+                .get("detectedLanguage")
+                .and_then(|d| d.get("language"))
+                .and_then(|l| l.as_str())
+            {
+                detected_src = det.to_string();
+            }
+        }
+        let tr = item
+            .get("translations")
+            .and_then(|t| t.as_array())
+            .and_then(|a| a.first())
+            .and_then(|first| first.get("text"))
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| "Edge 缺少译文字段".to_string())?;
+        translations.push(tr.trim().to_string());
+    }
+
+    Ok(FreeOnlineTranslateResult {
+        source_lang: detected_src,
+        target_lang: to_code.to_string(),
+        translations,
+        provider: "Microsoft Edge 神经翻译".into(),
+    })
+}
+
+fn try_translate_via_transmart(
+    source_lang: &str,
+    target_lang: &str,
+    texts: &[String],
+) -> Result<FreeOnlineTranslateResult, String> {
+    let src_code = normalize_transmart_lang(source_lang);
+    let tgt_code = normalize_transmart_lang(target_lang);
+    if src_code == tgt_code {
+        return Err("TranSmart 同语种跳过".into());
+    }
+
+    let req_json = serde_json::json!({
+        "header": {
+            "fn": "auto_translation",
+            "client_key": "browser-chrome-126.0.0-Windows_10-df4bd4c5-a65d-44b2-a40f-42f34f3535f2-1718000000000"
+        },
+        "type": "plain",
+        "model_category": "normal",
+        "source": {
+            "lang": src_code,
+            "text_list": texts
+        },
+        "target": {
+            "lang": tgt_code
+        }
+    });
+    let body = serde_json::to_vec(&req_json).map_err(|e| e.to_string())?;
+    let args = vec![
+        "-fsSL".into(),
+        "--connect-timeout".into(),
+        "3".into(),
+        "--max-time".into(),
+        "6".into(),
+        "-X".into(),
+        "POST".into(),
+        "-H".into(),
+        "Content-Type: application/json; charset=UTF-8".into(),
+        "-A".into(),
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".into(),
+        "--data-binary".into(),
+        "@-".into(),
+        "https://transmart.qq.com/api/imt".into(),
+    ];
+    let resp_bytes = run_curl_request(&args, Some(&body))?;
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&resp_bytes).map_err(|e| format!("TranSmart JSON 解析失败: {e}"))?;
+    let list = parsed
+        .get("auto_translation")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "TranSmart 未返回 auto_translation".to_string())?;
+    if list.len() != texts.len() {
+        return Err("TranSmart 返回行数不一致".into());
+    }
+
+    let mut translations = Vec::with_capacity(texts.len());
+    for item in list {
+        let s = item
+            .as_str()
+            .ok_or_else(|| "TranSmart 译文项非字符串".to_string())?;
+        translations.push(s.trim().to_string());
+    }
+
+    Ok(FreeOnlineTranslateResult {
+        source_lang: src_code.to_string(),
+        target_lang: normalize_edge_target_lang(target_lang).to_string(),
+        translations,
+        provider: "腾讯 TranSmart 神经翻译".into(),
+    })
+}
+
+fn try_translate_via_gtx(
+    source_lang: &str,
+    target_lang: &str,
+    texts: &[String],
+) -> Result<FreeOnlineTranslateResult, String> {
+    let tl = normalize_gtx_target_lang(target_lang);
+    // 使用不会与自然文本混淆的换行分隔标记者合并请求，一次往返完成多段翻译
+    let sep = "\n[[[SNAPLITE_SEG]]]\n";
+    let joined = texts.join(sep);
+    let encoded = url_encode_component(&joined);
+    let url = format!(
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={tl}&dt=t&q={encoded}"
+    );
+    let args = vec![
+        "-fsSL".into(),
+        "--connect-timeout".into(),
+        "3".into(),
+        "--max-time".into(),
+        "6".into(),
+        "-A".into(),
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".into(),
+        url,
+    ];
+    let resp_bytes = run_curl_request(&args, None)?;
+    let trimmed = String::from_utf8_lossy(&resp_bytes);
+    if trimmed.trim_start().starts_with('<') {
+        return Err("GTX 返回 HTML 验证页".into());
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&resp_bytes).map_err(|e| format!("GTX JSON 解析失败: {e}"))?;
+    let segs = parsed
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "GTX 缺少翻译分段".to_string())?;
+
+    let mut full_translated = String::new();
+    for seg in segs {
+        if let Some(piece) = seg.as_array().and_then(|a| a.first()).and_then(|s| s.as_str()) {
+            full_translated.push_str(piece);
+        }
+    }
+
+    let detected = parsed
+        .as_array()
+        .and_then(|a| a.get(2))
+        .and_then(|s| s.as_str())
+        .unwrap_or(source_lang)
+        .to_string();
+
+    let parts: Vec<String> = full_translated
+        .split("[[[SNAPLITE_SEG]]]")
+        .map(|s| s.trim().to_string())
+        .collect();
+    if parts.len() != texts.len() {
+        return Err("GTX 分段还原数量不匹配".into());
+    }
+
+    Ok(FreeOnlineTranslateResult {
+        source_lang: detected,
+        target_lang: normalize_edge_target_lang(target_lang).to_string(),
+        translations: parts,
+        provider: "Google Neural MT".into(),
+    })
+}
+
+fn try_translate_via_mymemory(
+    source_lang: &str,
+    target_lang: &str,
+    texts: &[String],
+) -> Result<FreeOnlineTranslateResult, String> {
+    if texts.len() > 8 {
+        return Err("MyMemory 仅用于少量短句兜底".into());
+    }
+    let sl = if source_lang.starts_with("zh") {
+        "zh-CN"
+    } else if source_lang.starts_with("ja") {
+        "ja"
+    } else if source_lang.starts_with("ko") {
+        "ko"
+    } else {
+        "en"
+    };
+    let tl = normalize_gtx_target_lang(target_lang);
+    if sl.eq_ignore_ascii_case(tl) {
+        return Err("MyMemory 同语种跳过".into());
+    }
+
+    let mut translations = Vec::with_capacity(texts.len());
+    for text in texts {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            translations.push(String::new());
+            continue;
+        }
+        let url = format!(
+            "https://api.mymemory.translated.net/get?q={}&langpair={}|{}",
+            url_encode_component(trimmed),
+            sl,
+            tl
+        );
+        let args = vec![
+            "-fsSL".into(),
+            "--connect-timeout".into(),
+            "3".into(),
+            "--max-time".into(),
+            "5".into(),
+            url,
+        ];
+        let bytes = run_curl_request(&args, None)?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| format!("MyMemory JSON 失败: {e}"))?;
+        let status = parsed
+            .get("responseStatus")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let tr = parsed
+            .get("responseData")
+            .and_then(|d| d.get("translatedText"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let upper = tr.to_ascii_uppercase();
+        if status != 200
+            || tr.is_empty()
+            || upper.contains("MYMEMORY WARNING")
+            || upper.contains("QUERY LENGTH LIMIT")
+            || upper.contains("INVALID LANGUAGE PAIR")
+        {
+            return Err("MyMemory 配额受限或响应无效".into());
+        }
+        translations.push(tr);
+    }
+
+    Ok(FreeOnlineTranslateResult {
+        source_lang: sl.to_string(),
+        target_lang: normalize_edge_target_lang(target_lang).to_string(),
+        translations,
+        provider: "MyMemory Neural MT".into(),
+    })
+}
+
+pub fn translate_texts_via_free_endpoints(
+    source_lang: &str,
+    target_lang: &str,
+    texts: Vec<String>,
+) -> Result<FreeOnlineTranslateResult, String> {
+    if texts.is_empty() {
+        return Ok(FreeOnlineTranslateResult {
+            source_lang: source_lang.to_string(),
+            target_lang: target_lang.to_string(),
+            translations: Vec::new(),
+            provider: "noop".into(),
+        });
+    }
+
+    if let Ok(res) = try_translate_via_edge(source_lang, target_lang, &texts) {
+        return Ok(res);
+    }
+    if let Ok(res) = try_translate_via_transmart(source_lang, target_lang, &texts) {
+        return Ok(res);
+    }
+    if let Ok(res) = try_translate_via_gtx(source_lang, target_lang, &texts) {
+        return Ok(res);
+    }
+    if let Ok(res) = try_translate_via_mymemory(source_lang, target_lang, &texts) {
+        return Ok(res);
+    }
+
+    Err("所有免密钥在线神经翻译通道当前均不可达".into())
+}
+

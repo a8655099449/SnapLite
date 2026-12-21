@@ -33,13 +33,21 @@ import {
 import { getAnnotationToolCursor } from './cursors';
 import { samplePixelFromSnapshot } from './pixelBuffer';
 import {
+  detectStaticTopBottomBands,
   findVerticalScrollShift,
   rgbaToCompactGrayFrame,
 } from './scrollStitcher';
 import {
+  deduplicateTranslationUnits,
+  isValidNeuralTranslationText,
+  parseGtxBatchResponse,
+} from './smartTranslator';
+import {
   computeTranslationBlockLayout,
+  fitTranslationBlocksNonOverlapping,
   wrapTranslationText,
 } from './translationRenderer';
+import { computeVisionCompanionPosition } from '../components/VisionCompanionPanel';
 import {
   formatOcrLinesToDocument,
   normalizeOcrLineText,
@@ -50,6 +58,12 @@ import {
   enhanceRgbaForOcr,
   mapOcrLinesToOriginalSpace,
 } from './ocrPreprocessor';
+import {
+  fuseDualEngineOcrLines,
+  repairLatinOcrText,
+  repairOcrLinesAccuracy,
+  scoreOcrLinesQuality,
+} from './ocrPostProcessor';
 import { extractSimulatedSceneOcrLines } from './desktopSceneRenderer';
 import {
   detectTextLanguageLocal,
@@ -1402,3 +1416,300 @@ test('scroll capture passthrough and 2-deck grouped toolbar contracts hold', () 
   assert.ok(overlayTsx.includes('image/png'));
   assert.ok(overlayTsx.includes('annotation-deck') && overlayTsx.includes('workflow-deck'));
 });
+
+test('ocrPostProcessor repairs monospace split words, pipe misreads, and case flips while preserving valid code and camelCase', () => {
+  // 1. 用户真实反馈回归用例：GitHub Release 行内代码胶囊拆字 + 竖线误识 + 大小写翻转
+  assert.equal(
+    repairLatinOcrText('- 1 commit tO m a | n since thiS release'),
+    '- 1 commit to main since this release'
+  );
+  assert.equal(
+    normalizeOcrLineText('- 1 commit tO m a | n since thiS release'),
+    '- 1 commit to main since this release'
+  );
+
+  // 2. 复杂英文 / 版本号 / 词内竖线混淆修复
+  assert.equal(
+    repairLatinOcrText('2 cOmmitS tO m a s t e r sInce v 0 . 2 . 3 releaSe'),
+    '2 commits to master since v0.2.3 release'
+  );
+  assert.equal(
+    repairLatinOcrText('Merged p u | l request |ntO m a | n'),
+    'Merged pull request into main'
+  );
+  assert.equal(repairLatinOcrText('bu|ld f|ag g | t'), 'build flag git');
+
+  // 3. 绝不误改真实代码运算符、联合类型、驼峰变量名、专有名词与全大写缩写
+  assert.equal(repairLatinOcrText('const mask = a | b;'), 'const mask = a | b;');
+  assert.equal(repairLatinOcrText('const ok = a || b;'), 'const ok = a || b;');
+  assert.equal(repairLatinOcrText('type Val = string|number;'), 'type Val = string|number;');
+  assert.equal(
+    repairLatinOcrText('useState captureBridge PlatformCaptureBackend clientX originY macOS WebGL OCR API'),
+    'useState captureBridge PlatformCaptureBackend clientX originY macOS WebGL OCR API'
+  );
+
+  // 4. 词框级单字符碎片重组
+  const repairedLines = repairOcrLinesAccuracy([
+    {
+      text: '1 commit tO m a | n',
+      x: 10,
+      y: 20,
+      width: 200,
+      height: 18,
+      words: [
+        { text: '1', x: 10, y: 20, width: 10, height: 18 },
+        { text: 'commit', x: 26, y: 20, width: 52, height: 18 },
+        { text: 'tO', x: 84, y: 20, width: 18, height: 18 },
+        { text: 'm', x: 110, y: 20, width: 10, height: 18 },
+        { text: 'a', x: 123, y: 20, width: 9, height: 18 },
+        { text: '|', x: 135, y: 20, width: 5, height: 18 },
+        { text: 'n', x: 143, y: 20, width: 9, height: 18 },
+      ],
+    },
+  ]);
+  assert.equal(repairedLines[0].text, '1 commit to main');
+  assert.equal(
+    repairedLines[0].words?.map((w) => w.text).join(' '),
+    '1 commit to main'
+  );
+});
+
+test('fuseDualEngineOcrLines fuses CJK + English OCR engines and non-destructive 2x wide preprocessing preserves code pill contrast', () => {
+  // 1. 纯英文行：英文辅引擎完整替换中文引擎劣化的识别结果
+  const pureEnFused = fuseDualEngineOcrLines(
+    [
+      {
+        text: '- 1 commit tO m a | n since thiS release',
+        x: 20,
+        y: 30,
+        width: 310,
+        height: 20,
+      },
+    ],
+    [
+      {
+        text: '- 1 commit to main since this release',
+        x: 20,
+        y: 30,
+        width: 310,
+        height: 20,
+      },
+    ]
+  );
+  assert.equal(pureEnFused.length, 1);
+  assert.equal(pureEnFused[0].text, '- 1 commit to main since this release');
+
+  // 2. 中英混排行：保留中文引擎识别的汉字词框，在非中文区间无缝拼接英文引擎词框
+  const mixedFused = fuseDualEngineOcrLines(
+    [
+      {
+        text: '向 m a | n 分支提交了 1 cOmmit',
+        x: 10,
+        y: 60,
+        width: 260,
+        height: 20,
+        words: [
+          { text: '向', x: 10, y: 60, width: 18, height: 20 },
+          { text: 'm', x: 34, y: 60, width: 10, height: 20 },
+          { text: 'a', x: 46, y: 60, width: 9, height: 20 },
+          { text: '|', x: 57, y: 60, width: 5, height: 20 },
+          { text: 'n', x: 64, y: 60, width: 10, height: 20 },
+          { text: '分支提交了', x: 80, y: 60, width: 90, height: 20 },
+          { text: '1', x: 176, y: 60, width: 10, height: 20 },
+          { text: 'cOmmit', x: 192, y: 60, width: 62, height: 20 },
+        ],
+      },
+    ],
+    [
+      {
+        text: 'main 1 commit',
+        x: 34,
+        y: 60,
+        width: 220,
+        height: 20,
+        words: [
+          { text: 'main', x: 34, y: 60, width: 40, height: 20 },
+          { text: '1', x: 176, y: 60, width: 10, height: 20 },
+          { text: 'commit', x: 192, y: 60, width: 62, height: 20 },
+        ],
+      },
+    ]
+  );
+  assert.equal(normalizeOcrLineText(mixedFused[0].text), '向 main 分支提交了 1 commit');
+  assert.ok(scoreOcrLinesQuality(pureEnFused) > 15);
+
+  // 3. 1080p 大宽度选区（如 1600x500）依然获得完整 2x 超分，而非退化回 1x
+  const widePlan = computeOcrPreprocessPlan(1600, 500, 24);
+  assert.equal(widePlan.scale, 2);
+
+  // 4. 浅灰底行内代码胶囊 (#EFF1F3 = 241) 不被硬白场截断抹平，保留柔和灰阶边界
+  const pillRgba = new Uint8ClampedArray(4 * 4);
+  // 像素 0: 纯白底 #FFFFFF, 像素 1: GitHub 灰底代码胶囊 #EFF1F3, 像素 2: 文字深灰 #24292F, 像素 3: 纯白底 #FFFFFF
+  pillRgba.set([
+    255, 255, 255, 255,
+    239, 241, 243, 255,
+    36, 41, 47, 255,
+    255, 255, 255, 255,
+  ]);
+  const pillStats = enhanceRgbaForOcr(pillRgba, 4, 1);
+  assert.equal(pillStats.invertedDarkBg, false);
+  assert.equal(pillRgba[0], 255);
+  assert.ok(
+    pillRgba[4] >= 235 && pillRgba[4] < 252,
+    `Inline code pill background should retain soft gray contrast (<252), got ${pillRgba[4]}`
+  );
+  assert.ok(pillRgba[8] < 50);
+});
+
+test('smartTranslator deduplicates repeated UI labels, rejects quota/HTML poison responses, and offline sentence engine translates GitHub lines cleanly', () => {
+  const plan = deduplicateTranslationUnits(['Save As', '  ', 'Cancel', 'Save As', 'Cancel']);
+  assert.deepEqual(plan.uniqueTexts, ['Save As', 'Cancel']);
+  assert.deepEqual(plan.indexMap, [0, -1, 1, 0, 1]);
+
+  assert.equal(isValidNeuralTranslationText('已保存更改'), true);
+  assert.equal(
+    isValidNeuralTranslationText('MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY'),
+    false
+  );
+  assert.equal(isValidNeuralTranslationText('<!DOCTYPE html><html>Captcha</html>'), false);
+
+  const gtxParsed = parseGtxBatchResponse(
+    [
+      [
+        ['自此版本发布以来提交了 1 次更改\n[[[SNAPLITE_SEG]]]\n', 'src1'],
+        ['拉取请求已合并', 'src2'],
+      ],
+      null,
+      'en',
+    ],
+    2
+  );
+  assert.ok(gtxParsed);
+  assert.deepEqual(gtxParsed.translations, ['自此版本发布以来提交了 1 次更改', '拉取请求已合并']);
+  assert.equal(gtxParsed.detectedLang, 'en');
+
+  const offlineOut = translateTextsWithBuiltinLexicon(
+    [
+      '- 1 commit to main since this release',
+      'Sign in to view all pull requests',
+      'cargo build --release (x86_64-pc-windows-msvc)',
+      '$ cargo build --release --target x86_64-pc-windows-msvc',
+    ],
+    'en',
+    'zh-Hans'
+  );
+  assert.equal(offlineOut[0], '- 自此版本发布以来向 main 分支提交了 1 次更改');
+  // 确保普通介词 in 绝不会被误译为「耗时」
+  assert.equal(offlineOut[1].includes('耗时'), false);
+  assert.ok(offlineOut[1].includes('登录') && offlineOut[1].includes('拉取请求'));
+  // 确保 CLI 参数与平台三元组不被误拆为「--版本」或「窗口」
+  assert.ok(offlineOut[2].includes('--release'));
+  assert.ok(offlineOut[2].includes('x86_64-pc-windows-msvc'));
+  assert.equal(offlineOut[2].includes('--版本'), false);
+  assert.equal(offlineOut[2].includes('窗口'), false);
+  assert.equal(offlineOut[3], '$ cargo build --release --target x86_64-pc-windows-msvc');
+});
+
+test('fitTranslationBlocksNonOverlapping clamps vertically stacked translated blocks so neighbors never collide', () => {
+  const layouts = fitTranslationBlocksNonOverlapping(
+    [
+      {
+        box: [100, 50, 160, 450], // y ≈ 20..32 (12px raw -> ~16px box)
+        original: 'Short header',
+        translated: '这是一段非常长且在窄框内原本会向下折成三四行从而盖住下方相邻文本行的测试译文内容',
+      },
+      {
+        box: [190, 50, 250, 450], // y ≈ 38..50
+        original: 'Second row right below',
+        translated: '紧贴在正下方的第二行译文',
+      },
+    ],
+    400,
+    200
+  );
+
+  assert.equal(layouts.length, 2);
+  assert.ok(
+    layouts[0].y + layouts[0].height <= layouts[1].y + 1,
+    `Top block bottom (${layouts[0].y + layouts[0].height}) must not overlap second block top (${layouts[1].y})`
+  );
+});
+
+test('detectStaticTopBottomBands and findVerticalScrollShift accurately align scrolled frames with sticky top header and sticky bottom footer', () => {
+  const w = 64;
+  const h = 220;
+  const headerH = 32;
+  const footerH = 24;
+  const trueShift = 54;
+
+  // 构造连续虚拟文档纹理行（避免周期重复导致歧义）
+  const docRowLuma = (docY: number, x: number): number =>
+    ((docY * 37 + x * 13 + ((docY >> 2) * 53)) & 0xff);
+
+  const buildStickyViewportRgba = (scrollOffset: number): Uint8ClampedArray => {
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        let v: number;
+        if (y < headerH) {
+          // 固定粘性顶栏
+          v = (y * 19 + x * 7) & 0xff;
+        } else if (y >= h - footerH) {
+          // 固定粘性底栏
+          v = ((h - y) * 23 + x * 11) & 0xff;
+        } else {
+          // 中间真实滚动文档区
+          v = docRowLuma(y - headerH + scrollOffset, x);
+        }
+        const p = (y * w + x) * 4;
+        rgba[p] = v;
+        rgba[p + 1] = v;
+        rgba[p + 2] = v;
+        rgba[p + 3] = 255;
+      }
+    }
+    return rgba;
+  };
+
+  const frame0 = rgbaToCompactGrayFrame(buildStickyViewportRgba(0), w, h);
+  const frame1 = rgbaToCompactGrayFrame(buildStickyViewportRgba(trueShift), w, h);
+
+  const bands = detectStaticTopBottomBands(frame0, frame1);
+  assert.ok(bands.stickyHeaderPx >= headerH, `Expected stickyHeaderPx >= ${headerH}, got ${bands.stickyHeaderPx}`);
+  assert.ok(bands.stickyFooterPx >= footerH, `Expected stickyFooterPx >= ${footerH}, got ${bands.stickyFooterPx}`);
+
+  const match = findVerticalScrollShift(frame0, frame1);
+  assert.equal(match.isDuplicate, false);
+  assert.equal(match.matched, true);
+  assert.equal(match.shiftPx, trueShift);
+});
+
+test('VisionCompanionPanel docking and Snow Shot Win32 scroll/translation contracts hold', () => {
+  // 1. 右侧空间充足时默认停靠在选区右侧
+  const rightDock = computeVisionCompanionPosition(
+    { x: 120, y: 100, width: 500, height: 320 },
+    { width: 1440, height: 900 }
+  );
+  assert.equal(rightDock.left, 120 + 500 + 14);
+
+  // 2. 选区靠近右边缘时自动翻转停靠到选区左侧
+  const leftDock = computeVisionCompanionPosition(
+    { x: 820, y: 100, width: 540, height: 320 },
+    { width: 1440, height: 900 }
+  );
+  assert.ok(leftDock.left < 820);
+
+  // 3. 架构契约检查：免密钥多源神经翻译桥 + 图上 OCR 交互文字框 + Z 序滚轮路由 + 捕获防污染
+  const root = process.cwd();
+  const offlineRs = fs.readFileSync(path.join(root, 'src-tauri/src/offline_models.rs'), 'utf8');
+  const winRs = fs.readFileSync(path.join(root, 'src-tauri/src/platform/windows.rs'), 'utf8');
+  const companionTsx = fs.readFileSync(path.join(root, 'src/components/VisionCompanionPanel.tsx'), 'utf8');
+  const overlayTsx = fs.readFileSync(path.join(root, 'src/components/CaptureOverlay.tsx'), 'utf8');
+
+  assert.ok(offlineRs.includes('translate_texts_via_free_endpoints'));
+  assert.ok(winRs.includes('find_scrollable_target_window_at') && winRs.includes('WDA_EXCLUDEFROMCAPTURE'));
+  assert.ok(companionTsx.includes('ocr-result-panel') && companionTsx.includes('translation-control-strip'));
+  assert.ok(overlayTsx.includes('ocr-image-line-box') && overlayTsx.includes('VisionCompanionPanel'));
+});
+
+

@@ -1016,6 +1016,15 @@ export const captureBridge = {
       height: number;
       words: Array<{ text: string; x: number; y: number; width: number; height: number }>;
     }>;
+    latinLanguage?: string | null;
+    latinLines?: Array<{
+      text: string;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      words: Array<{ text: string; x: number; y: number; width: number; height: number }>;
+    }>;
   } | null> {
     const invoke = getTauriInvoke();
     if (!invoke) return null;
@@ -1140,6 +1149,27 @@ export const captureBridge = {
       throw new Error('Web 预览环境不支持本地推理可执行文件；请在 Windows 桌面端使用。');
     }
     return invoke('translate_with_local_pack', {
+      sourceLang,
+      targetLang,
+      texts,
+    });
+  },
+
+  async translateTextsFreeOnline(
+    sourceLang: string,
+    targetLang: string,
+    texts: string[]
+  ): Promise<{
+    sourceLang: string;
+    targetLang: string;
+    translations: string[];
+    provider: string;
+  } | null> {
+    const invoke = getTauriInvoke();
+    if (!invoke) {
+      return null;
+    }
+    return invoke('translate_texts_free_online', {
       sourceLang,
       targetLang,
       texts,

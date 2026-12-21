@@ -148,6 +148,10 @@ pub struct LocalOcrResult {
     pub image_height: u32,
     #[serde(default)]
     pub lines: Vec<OcrLineBox>,
+    #[serde(default)]
+    pub latin_language: Option<String>,
+    #[serde(default)]
+    pub latin_lines: Vec<OcrLineBox>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

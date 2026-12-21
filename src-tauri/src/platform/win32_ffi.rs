@@ -154,6 +154,12 @@ pub const TOKEN_QUERY: DWORD = 0x0008;
 pub const TOKEN_INFORMATION_CLASS_ELEVATION: u32 = 20;
 pub const SW_SHOWNORMAL: i32 = 1;
 pub const MOUSEEVENTF_WHEEL: DWORD = 0x0800;
+pub const GW_HWNDNEXT: UINT = 2;
+pub const CWP_SKIPINVISIBLE: UINT = 0x0001;
+pub const CWP_SKIPDISABLED: UINT = 0x0002;
+pub const CWP_SKIPTRANSPARENT: UINT = 0x0004;
+pub const WDA_NONE: DWORD = 0x0000_0000;
+pub const WDA_EXCLUDEFROMCAPTURE: DWORD = 0x0000_0011;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -322,12 +328,18 @@ extern "system" {
     ) -> BOOL;
 
     pub fn EnumWindows(lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> BOOL;
+    pub fn GetTopWindow(hWnd: HWND) -> HWND;
+    pub fn GetWindow(hWnd: HWND, uCmd: UINT) -> HWND;
     pub fn IsWindowVisible(hWnd: HWND) -> BOOL;
+    pub fn IsWindowEnabled(hWnd: HWND) -> BOOL;
     pub fn IsIconic(hWnd: HWND) -> BOOL;
     pub fn GetWindowTextLengthW(hWnd: HWND) -> i32;
     pub fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
     pub fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
     pub fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
+    pub fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
+    pub fn ChildWindowFromPointEx(hwnd: HWND, pt: POINT, flags: UINT) -> HWND;
+    pub fn SetWindowDisplayAffinity(hWnd: HWND, dwAffinity: DWORD) -> BOOL;
     pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut DWORD) -> DWORD;
 
     pub fn OpenClipboard(hWndNewOwner: HWND) -> BOOL;

@@ -8,6 +8,8 @@
  * - 自动识别无序/有序列表与合并自然段软换行
  */
 
+import { repairLatinOcrText } from './ocrPostProcessor';
+
 export interface OcrWordBox {
   text: string;
   x: number;
@@ -43,7 +45,7 @@ const CODE_HINT_RE =
   /(?:^\s*(?:const|let|var|function|export|import|interface|type|class|fn|pub|struct|enum|impl|def|return|if|for|while|async|await)\b|^\s*\$\s+|=>|::|;\s*$|\{\s*$|\}\s*$|#include\b|SELECT\s+.+\s+FROM\b|POST\s+\/|GET\s+\/)/i;
 
 /**
- * 清理 Windows OCR 在中文字符间插入的多余空格，同时保留英文单词间的正常空格
+ * 清理 Windows OCR 在中文字符间插入的多余空格，并修复英文等宽拆字、竖线误识与大小写翻转
  */
 export function normalizeOcrLineText(raw: string): string {
   let out = raw.replace(/\r/g, '').trim();
@@ -52,6 +54,7 @@ export function normalizeOcrLineText(raw: string): string {
   out = out.replace(CJK_PUNCT_SPACE_RE, '$1$2');
   out = out.replace(/([（【《「『“‘])\s+([\u3400-\u9fff\u3040-\u30ff\uac00-\ud7afA-Za-z0-9])/g, '$1$2');
   out = out.replace(/([，。！？；：、）】》」』])\s+/g, '$1');
+  out = repairLatinOcrText(out);
   return out;
 }
 

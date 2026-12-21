@@ -3,11 +3,13 @@ import {
   Check,
   Copy,
   Download,
+  Gauge,
   Mouse,
   Pause,
   Pin,
   Play,
   ScrollText,
+  Undo2,
   X,
 } from 'lucide-react';
 import type { CaptureRect } from '../types/snaplite';
@@ -70,11 +72,14 @@ const SIMULATED_SCROLL_PARAGRAPHS: Array<{
   { kind: 'card', text: '已滚动至演示长文档底部 — 点击「复制完成」即可导出长图' },
 ];
 
+const SIM_STICKY_HEADER_H = 30;
+const SIM_STICKY_FOOTER_H = 24;
 const SIM_ROW_HEIGHT = 38;
-const SIM_TOTAL_DOC_HEIGHT = SIMULATED_SCROLL_PARAGRAPHS.length * SIM_ROW_HEIGHT + 36;
+const SIM_TOTAL_DOC_HEIGHT = SIMULATED_SCROLL_PARAGRAPHS.length * SIM_ROW_HEIGHT + 40;
 
 /**
- * 在 Web 预览沙箱中渲染连续可滚动文档帧（所有帧处于同一连续坐标系，保证自动滚动与手动滚轮 100% 真实重叠对齐）
+ * 在 Web 预览沙箱中渲染带固定顶栏（Sticky Header）与固定状态底栏（Sticky Footer）的连续可滚动文档帧：
+ * 真实检验并直观演示 ScrollStitcher 自动剔除中间帧重复顶栏/底栏的能力
  */
 function renderSimulatedScrollViewport(
   target: HTMLCanvasElement,
@@ -94,15 +99,28 @@ function renderSimulatedScrollViewport(
   ctx.fillStyle = '#0f172a';
   ctx.fillRect(0, 0, lw, lh);
 
-  const firstRow = Math.max(0, Math.floor((scrollOffsetPx - 14) / SIM_ROW_HEIGHT));
-  const visibleRows = Math.ceil(lh / SIM_ROW_HEIGHT) + 3;
+  const hasRoomForSticky = lh >= 160;
+  const headerH = hasRoomForSticky ? SIM_STICKY_HEADER_H : 0;
+  const footerH = hasRoomForSticky ? SIM_STICKY_FOOTER_H : 0;
+  const bodyTop = headerH;
+  const bodyBottom = lh - footerH;
+  const bodyH = Math.max(40, bodyBottom - bodyTop);
+
+  // 裁剪中间滚动正文区，防止滚动文字穿入固定顶栏与固定底栏
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, bodyTop, lw, bodyH);
+  ctx.clip();
+
+  const firstRow = Math.max(0, Math.floor((scrollOffsetPx - 10) / SIM_ROW_HEIGHT));
+  const visibleRows = Math.ceil(bodyH / SIM_ROW_HEIGHT) + 3;
 
   for (let i = 0; i < visibleRows; i += 1) {
     const idx = firstRow + i;
     if (idx < 0 || idx >= SIMULATED_SCROLL_PARAGRAPHS.length) continue;
     const item = SIMULATED_SCROLL_PARAGRAPHS[idx];
-    const y = idx * SIM_ROW_HEIGHT - scrollOffsetPx + 14;
-    if (y + SIM_ROW_HEIGHT < -4 || y > lh + 4) continue;
+    const y = bodyTop + idx * SIM_ROW_HEIGHT - scrollOffsetPx + 8;
+    if (y + SIM_ROW_HEIGHT < bodyTop - 4 || y > bodyBottom + 4) continue;
 
     if (item.kind === 'h') {
       ctx.fillStyle = '#38bdf8';
@@ -130,17 +148,40 @@ function renderSimulatedScrollViewport(
       ctx.fillText(item.text, 16, y + 20);
     }
   }
+  ctx.restore();
 
-  // 右侧模拟滚动条（位于 ScrollStitcher 自动忽略的右侧 20px 边缘区内，贴近真实窗口滚动视觉）
-  const maxOffset = Math.max(1, SIM_TOTAL_DOC_HEIGHT - lh);
-  const trackH = Math.max(40, lh - 16);
-  const thumbH = Math.max(24, Math.round((lh / SIM_TOTAL_DOC_HEIGHT) * trackH));
+  // 固定顶部粘性导航栏（仅在长图最顶部保留一份）
+  if (headerH > 0) {
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(0, 0, lw, headerH);
+    ctx.fillStyle = 'rgba(148,163,184,0.22)';
+    ctx.fillRect(0, headerH - 1, lw, 1);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.fillText('SnapLite Architecture Docs · 固定导航顶栏（自动去重）', 14, 19);
+  }
+
+  // 固定底部状态栏（仅在整张长图最底部保留一份，绝不在中间重复出现）
+  if (footerH > 0) {
+    ctx.fillStyle = '#020617';
+    ctx.fillRect(0, lh - footerH, lw, footerH);
+    ctx.fillStyle = 'rgba(56,189,248,0.25)';
+    ctx.fillRect(0, lh - footerH, lw, 1);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '11px "JetBrains Mono", Consolas, monospace';
+    ctx.fillText('UTF-8 · Sticky Status Bar (仅长图最底部保留)', 14, lh - 8);
+  }
+
+  // 右侧模拟滚动条（位于 ScrollStitcher 自动忽略的右侧 16px 边缘区内）
+  const maxOffset = Math.max(1, SIM_TOTAL_DOC_HEIGHT - bodyH);
+  const trackH = Math.max(32, bodyH - 12);
+  const thumbH = Math.max(20, Math.round((bodyH / SIM_TOTAL_DOC_HEIGHT) * trackH));
   const progress = Math.max(0, Math.min(1, scrollOffsetPx / maxOffset));
-  const thumbY = 8 + Math.round(progress * (trackH - thumbH));
+  const thumbY = bodyTop + 6 + Math.round(progress * (trackH - thumbH));
   ctx.fillStyle = 'rgba(148,163,184,0.14)';
-  ctx.fillRect(lw - 8, 8, 4, trackH);
+  ctx.fillRect(lw - 7, bodyTop + 6, 4, trackH);
   ctx.fillStyle = 'rgba(56,189,248,0.55)';
-  ctx.fillRect(lw - 8, thumbY, 4, thumbH);
+  ctx.fillRect(lw - 7, thumbY, 4, thumbH);
 
   ctx.restore();
 }
@@ -161,19 +202,24 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
     width: window.innerWidth,
     height: window.innerHeight,
   }));
-  // 默认开启自动滚动（桌面端与 Web 端均即开即滚，同时支持随时切手动滚轮）
+  // 默认开启自动滚动（桌面端与 Web 端均即开即滚，同时支持随时切手动滚轮与滚动速率）
   const [isAutoScrolling, setIsAutoScrolling] = useState<boolean>(true);
   const [isPaused, setIsPaused] = useState<boolean>(false);
+  const [scrollSpeed, setScrollSpeed] = useState<'normal' | 'fast'>('normal');
   const [stats, setStats] = useState<{
     frameCount: number;
     width: number;
     height: number;
     reachedEnd: boolean;
+    canUndo: boolean;
+    stickyMasked: boolean;
   }>({
     frameCount: 0,
     width: rect.width,
     height: rect.height,
     reachedEnd: false,
+    canUndo: false,
+    stickyMasked: false,
   });
 
   const stitcherRef = useRef<ScrollStitcher | null>(null);
@@ -285,7 +331,11 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
       const fc = simFrameRef.current;
       if (!stitcher || !fc) return;
       const dpr = window.devicePixelRatio || 1;
-      const maxSimScroll = Math.max(96, SIM_TOTAL_DOC_HEIGHT - rect.height);
+      const effectiveBodyH =
+        rect.height >= 160
+          ? Math.max(60, rect.height - SIM_STICKY_HEADER_H - SIM_STICKY_FOOTER_H)
+          : rect.height;
+      const maxSimScroll = Math.max(96, SIM_TOTAL_DOC_HEIGHT - effectiveBodyH);
       const clamped = Math.max(0, Math.min(maxSimScroll, Math.round(nextOffset)));
       if (clamped <= simScrollRef.current) {
         if (clamped >= maxSimScroll) {
@@ -298,6 +348,7 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
       renderSimulatedScrollViewport(fc, clamped, dpr);
       paintLiveViewport();
       const res = stitcher.appendFrame(fc);
+      const st = stitcher.getStats();
       const reachedEnd = res.reachedLimit || clamped >= maxSimScroll;
       if (reachedEnd) {
         setIsAutoScrolling(false);
@@ -307,6 +358,8 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
         width: rect.width,
         height: Math.round(res.totalHeight / dpr),
         reachedEnd,
+        canUndo: st.canUndo,
+        stickyMasked: st.stickyHeaderPx > 0 || st.stickyFooterPx > 0,
       });
       paintLivePreview();
     },
@@ -343,6 +396,8 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
         width: rect.width,
         height: Math.round(res.totalHeight / dpr),
         reachedEnd: res.reachedLimit,
+        canUndo: false,
+        stickyMasked: false,
       });
       paintLivePreview();
     } else if (sourceCanvas) {
@@ -366,6 +421,8 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
         width: rect.width,
         height: Math.round(res.totalHeight / dpr),
         reachedEnd: res.reachedLimit,
+        canUndo: false,
+        stickyMasked: false,
       });
       paintLivePreview();
     }
@@ -413,18 +470,20 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
 
       if (!isDesktop) {
         if (isAutoScrolling) {
-          const stepPx = Math.max(44, Math.min(110, Math.round(rect.height * 0.28)));
+          const ratio = scrollSpeed === 'fast' ? 0.36 : 0.24;
+          const stepPx = Math.max(40, Math.min(130, Math.round(rect.height * ratio)));
           applyWebSimScrollOffset(simScrollRef.current + stepPx);
         }
       } else {
         try {
           if (isAutoScrolling) {
+            const wheelDelta = scrollSpeed === 'fast' ? -360 : -240;
             await captureBridge.sendScrollWheelAt(
               Math.round(physicalCaptureRect.x + physicalCaptureRect.width / 2),
               Math.round(physicalCaptureRect.y + physicalCaptureRect.height / 2),
-              -240
+              wheelDelta
             );
-            // 留出 65ms 让浏览器/编辑器平滑滚动动画稳定后再抓帧，避免运动模糊并确保 ~70% 重叠率
+            // 留出 65ms 让浏览器/编辑器平滑滚动动画稳定后再抓帧，避免运动模糊并确保充足重叠率
             await new Promise<void>((r) => window.setTimeout(r, 65));
           }
           if (cancelled) return;
@@ -450,6 +509,7 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
               const fCtx = fc.getContext('2d', { willReadFrequently: true });
               fCtx?.drawImage(img, 0, 0, fc.width, fc.height);
               const res = stitcherRef.current.appendFrame(fc);
+              const st = stitcherRef.current.getStats();
 
               if (res.appended || res.reachedLimit) {
                 idleDuplicateCountRef.current = 0;
@@ -461,6 +521,8 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
                   width: rect.width,
                   height: Math.round(res.totalHeight / dpr),
                   reachedEnd: res.reachedLimit,
+                  canUndo: st.canUndo,
+                  stickyMasked: st.stickyHeaderPx > 0 || st.stickyFooterPx > 0,
                 });
                 paintLivePreview();
               } else if (isAutoScrolling && res.isDuplicate) {
@@ -479,12 +541,20 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
       }
 
       if (!cancelled) {
-        const nextDelay = isDesktop ? (isAutoScrolling ? 210 : 170) : 340;
+        const nextDelay = isDesktop
+          ? isAutoScrolling
+            ? scrollSpeed === 'fast'
+              ? 155
+              : 215
+            : 170
+          : scrollSpeed === 'fast'
+            ? 230
+            : 340;
         timerId = window.setTimeout(() => void tick(), nextDelay);
       }
     };
 
-    timerId = window.setTimeout(() => void tick(), isDesktop ? 180 : 260);
+    timerId = window.setTimeout(() => void tick(), isDesktop ? 180 : 250);
 
     return () => {
       cancelled = true;
@@ -493,6 +563,7 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
   }, [
     isAutoScrolling,
     isPaused,
+    scrollSpeed,
     isDesktop,
     rect.width,
     rect.height,
@@ -502,34 +573,61 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
     paintLivePreview,
   ]);
 
+  const finishWithAction = useCallback(
+    (action: 'copy' | 'save' | 'pin') => {
+      const stitcher = stitcherRef.current;
+      if (!stitcher) return;
+      const dataUrl = stitcher.toDataUrl('png', 0.92);
+      const s = stitcher.getStats();
+      const dpr = isDesktop
+        ? displayMeta?.scaleFactor || window.devicePixelRatio || 1
+        : window.devicePixelRatio || 1;
+      const logicalSize = {
+        width: Math.max(1, Math.round(s.width / dpr)),
+        height: Math.max(1, Math.round(s.height / dpr)),
+      };
+      if (action === 'copy') onCopyAndClose(dataUrl, logicalSize);
+      else if (action === 'save') onSaveImage(dataUrl, logicalSize);
+      else onPinImage(dataUrl, logicalSize);
+    },
+    [isDesktop, displayMeta?.scaleFactor, onCopyAndClose, onSaveImage, onPinImage]
+  );
+
+  const handleUndoLastFrame = useCallback(() => {
+    const stitcher = stitcherRef.current;
+    if (!stitcher) return;
+    if (!stitcher.undoLastFrame()) return;
+    const dpr = isDesktop
+      ? displayMeta?.scaleFactor || window.devicePixelRatio || 1
+      : window.devicePixelRatio || 1;
+    const st = stitcher.getStats();
+    setIsPaused(true);
+    setStats((prev) => ({
+      ...prev,
+      frameCount: st.frameCount,
+      height: Math.max(1, Math.round(st.height / dpr)),
+      reachedEnd: false,
+      canUndo: st.canUndo,
+      stickyMasked: st.stickyHeaderPx > 0 || st.stickyFooterPx > 0,
+    }));
+    paintLivePreview();
+    onNotify('已回退上一帧并暂停，可随时点击「继续」或手动滚轮微调');
+  }, [isDesktop, displayMeta?.scaleFactor, paintLivePreview, onNotify]);
+
   // 键盘 Esc 退出，Enter 快速复制完成
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         onCancel();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        finishWithAction('copy');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onCancel]);
-
-  const finishWithAction = (action: 'copy' | 'save' | 'pin') => {
-    const stitcher = stitcherRef.current;
-    if (!stitcher) return;
-    const dataUrl = stitcher.toDataUrl('png', 0.92);
-    const s = stitcher.getStats();
-    const dpr = isDesktop
-      ? displayMeta?.scaleFactor || window.devicePixelRatio || 1
-      : window.devicePixelRatio || 1;
-    const logicalSize = {
-      width: Math.max(1, Math.round(s.width / dpr)),
-      height: Math.max(1, Math.round(s.height / dpr)),
-    };
-    if (action === 'copy') onCopyAndClose(dataUrl, logicalSize);
-    else if (action === 'save') onSaveImage(dataUrl, logicalSize);
-    else onPinImage(dataUrl, logicalSize);
-  };
+  }, [onCancel, finishWithAction]);
 
   const renderPanelContent = () => (
     <>
@@ -554,8 +652,8 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
       </div>
 
       {/* 状态副栏 */}
-      <div className="flex items-center justify-between border-b border-slate-800/80 bg-slate-900/70 px-3 py-1.5 text-[11px] text-slate-300">
-        <span className="truncate">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/70 px-3 py-1.5 text-[11px] text-slate-300">
+        <span className="min-w-0 flex-1 truncate">
           {stats.reachedEnd
             ? '已到达页面底部'
             : isPaused
@@ -564,6 +662,9 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
                 ? '正在自动向下滚动拼接...'
                 : '手动模式：在选区滑动滚轮拼接'}
         </span>
+        {stats.stickyMasked && (
+          <span className="shrink-0 text-[10px] text-sky-400">固定栏已去重</span>
+        )}
       </div>
 
       {/* 长图增量预览滚动区 */}
@@ -588,7 +689,7 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
               setIsPaused(nextPaused);
               onNotify(nextPaused ? '已暂停滚动拼接' : '已继续滚动拼接');
             }}
-            className="flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 text-[11px] font-medium whitespace-nowrap text-slate-200 transition-colors hover:bg-slate-800"
+            className="flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 text-[11px] font-medium whitespace-nowrap shrink-0 text-slate-200 transition-colors hover:bg-slate-800"
           >
             {isPaused ? (
               <Play className="h-3 w-3 text-emerald-400" />
@@ -597,6 +698,7 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
             )}
             <span>{isPaused ? '继续' : '暂停'}</span>
           </button>
+
           <button
             type="button"
             onClick={() => {
@@ -604,14 +706,38 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
               setStats((prev) => ({ ...prev, reachedEnd: false }));
               setIsAutoScrolling((prev) => !prev);
             }}
-            className={`flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md border px-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
+            className={`flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md border px-2 text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
               isAutoScrolling
                 ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
                 : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
             }`}
           >
             <Mouse className="h-3 w-3" />
-            <span>{isAutoScrolling ? '自动滚动中' : '手动滚轮'}</span>
+            <span>{isAutoScrolling ? '自动滚动' : '手动滚轮'}</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label="切换自动滚动速度"
+            title="切换自动滚动速度（标准 / 快速）"
+            onClick={() =>
+              setScrollSpeed((prev) => (prev === 'normal' ? 'fast' : 'normal'))
+            }
+            className="flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 text-[11px] font-medium whitespace-nowrap shrink-0 text-slate-300 transition-colors hover:bg-slate-800"
+          >
+            <Gauge className="h-3 w-3 text-cyan-400" />
+            <span>{scrollSpeed === 'fast' ? '快速' : '标准'}</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label="撤销上一帧"
+            title="回退最近拼接的一帧"
+            disabled={!stats.canUndo}
+            onClick={handleUndoLastFrame}
+            className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-slate-700 bg-slate-900 text-slate-300 transition-colors hover:bg-slate-800 disabled:cursor-default disabled:opacity-35"
+          >
+            <Undo2 className="h-3.5 w-3.5" />
           </button>
         </div>
 

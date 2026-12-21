@@ -12,9 +12,7 @@ import { extractSimulatedSceneOcrLines } from './desktopSceneRenderer';
 import {
   detectTextLanguageLocal,
   raceWithTimeoutAndAbort,
-  resolveTargetLanguage,
   sampleBlockColorsFromCanvas,
-  translateTextsLocally,
   type SupportedLocalLang,
 } from './localTranslator';
 import {
@@ -22,7 +20,13 @@ import {
   type FormattedOcrDocument,
   type OcrRawLine,
 } from './ocrLayoutFormatter';
+import {
+  fuseDualEngineOcrLines,
+  repairOcrLinesAccuracy,
+  scoreOcrLinesQuality,
+} from './ocrPostProcessor';
 import { mapOcrLinesToOriginalSpace, preprocessCanvasForOcr } from './ocrPreprocessor';
+import { translateTextsSmart } from './smartTranslator';
 import type { TranslationBlock } from './translationRenderer';
 
 export interface OcrResult {
@@ -31,6 +35,10 @@ export interface OcrResult {
   language: string;
   elapsedMs: number;
   paragraphs?: FormattedOcrDocument['paragraphs'];
+  /** 原图像素空间下的逐行精确识别框（供图上点选/框选高亮层渲染） */
+  lines?: OcrRawLine[];
+  imageWidth?: number;
+  imageHeight?: number;
   engine?: string;
 }
 
@@ -41,6 +49,7 @@ export interface TranslateImageResult {
   elapsedMs: number;
   engine?: string;
   usedFallbackLexicon?: boolean;
+  ocrResult?: OcrResult;
 }
 
 export interface VisionSceneContext {
@@ -111,7 +120,7 @@ async function runBrowserLocalTextDetector(
 }
 
 /**
- * 纯本地离线 OCR 识别并智能还原 Markdown / 纯文本文档排版
+ * 纯本地离线 OCR 识别：同时返回图上逐行坐标框与智能还原的 Markdown / 纯文本文档排版
  */
 export async function requestImageOcr(
   imageDataUrl: string,
@@ -127,7 +136,7 @@ export async function requestImageOcr(
 
   const rawCanvas = canvasHint ?? (await dataUrlToCanvas(imageDataUrl, signal));
 
-  // 1. Windows 桌面端：先做自适应超分 + 暗色底反相锐化 + 24px 静默留白，再调用 Windows.Media.Ocr
+  // 1. Windows 桌面端：无损超分 + ClearType 亚像素去彩 + 双引擎 (CJK + English) 词级融合 + 质量评分回退
   if (isTauriDesktopRuntime()) {
     const origW = Math.max(1, rawCanvas?.width ?? 1);
     const origH = Math.max(1, rawCanvas?.height ?? 1);
@@ -142,22 +151,39 @@ export async function requestImageOcr(
         'Windows 本地离线 OCR 响应超时'
       );
 
-      let mappedLines = nativeRes
-        ? mapOcrLinesToOriginalSpace(nativeRes.lines, preprocessed)
+      let fusedLines = nativeRes
+        ? fuseDualEngineOcrLines(
+            mapOcrLinesToOriginalSpace(nativeRes.lines, preprocessed),
+            mapOcrLinesToOriginalSpace(nativeRes.latinLines ?? [], preprocessed)
+          )
         : [];
 
-      // 若暗色反相增强后意外返回 0 行，使用原始无损 PNG 兜底重试一次，确保召回率只增不减
-      if (mappedLines.length === 0 && preprocessed.invertedDarkBg) {
-        const rawPngBytes = dataUrlToUint8Array(rawCanvas.toDataURL('image/png'));
+      // 若暗色反相后识别行数为 0 或健康度得分极低（如混合明暗渐变卡片），使用不反相的超分原色图回退对比并择优录取
+      if (
+        preprocessed.invertedDarkBg &&
+        (fusedLines.length === 0 || scoreOcrLinesQuality(fusedLines) < 6)
+      ) {
+        const uninvertedPrep = preprocessCanvasForOcr(rawCanvas, { allowDarkInversion: false });
+        const uninvertedBytes = dataUrlToUint8Array(uninvertedPrep.pngDataUrl);
         const retryRes = await raceWithTimeoutAndAbort(
-          captureBridge.runLocalOcr(rawPngBytes),
+          captureBridge.runLocalOcr(uninvertedBytes),
           12000,
           signal,
           'Windows 本地离线 OCR 重试超时'
         ).catch(() => null);
-        if (retryRes && retryRes.lines.length > 0) {
-          nativeRes = retryRes;
-          mappedLines = retryRes.lines;
+        if (retryRes) {
+          const retryFused = fuseDualEngineOcrLines(
+            mapOcrLinesToOriginalSpace(retryRes.lines, uninvertedPrep),
+            mapOcrLinesToOriginalSpace(retryRes.latinLines ?? [], uninvertedPrep)
+          );
+          if (
+            retryFused.length > 0 &&
+            (fusedLines.length === 0 ||
+              scoreOcrLinesQuality(retryFused) > scoreOcrLinesQuality(fusedLines))
+          ) {
+            nativeRes = retryRes;
+            fusedLines = retryFused;
+          }
         }
       }
 
@@ -165,17 +191,20 @@ export async function requestImageOcr(
         throw new Error('桌面端离线 OCR 引擎暂时不可用。');
       }
 
-      const formatted = formatOcrLinesToDocument(mappedLines, origW, origH);
+      const formatted = formatOcrLinesToDocument(fusedLines, origW, origH);
+      const engineDetail = nativeRes.latinLanguage
+        ? `Windows.Media.Ocr 双引擎融合 (${nativeRes.language} + ${nativeRes.latinLanguage})`
+        : `Windows.Media.Ocr 超分离线引擎 (${nativeRes.language || 'auto'})`;
       return {
         markdown: formatted.markdown,
         plainText: formatted.plainText,
         paragraphs: formatted.paragraphs,
-        language:
-          nativeRes.language && nativeRes.language !== 'auto'
-            ? nativeRes.language
-            : detectTextLanguageLocal(formatted.plainText),
+        lines: fusedLines,
+        imageWidth: origW,
+        imageHeight: origH,
+        language: detectTextLanguageLocal(formatted.plainText),
         elapsedMs: Math.round(performance.now() - startMs),
-        engine: 'Windows.Media.Ocr (超分增强离线引擎)',
+        engine: engineDetail,
       };
     }
 
@@ -189,18 +218,20 @@ export async function requestImageOcr(
     if (!nativeRes) {
       throw new Error('桌面端离线 OCR 引擎暂时不可用。');
     }
-    const formatted = formatOcrLinesToDocument(
-      nativeRes.lines,
-      Math.max(1, nativeRes.imageWidth || 1),
-      Math.max(1, nativeRes.imageHeight || 1)
-    );
+    const fusedFallback = fuseDualEngineOcrLines(nativeRes.lines, nativeRes.latinLines ?? []);
+    const imgW = Math.max(1, nativeRes.imageWidth || 1);
+    const imgH = Math.max(1, nativeRes.imageHeight || 1);
+    const formatted = formatOcrLinesToDocument(fusedFallback, imgW, imgH);
     return {
       markdown: formatted.markdown,
       plainText: formatted.plainText,
       paragraphs: formatted.paragraphs,
-      language: nativeRes.language || 'auto',
+      lines: fusedFallback,
+      imageWidth: imgW,
+      imageHeight: imgH,
+      language: detectTextLanguageLocal(formatted.plainText),
       elapsedMs: Math.round(performance.now() - startMs),
-      engine: 'Windows.Media.Ocr (本地离线)',
+      engine: 'Windows.Media.Ocr (双引擎离线融合)',
     };
   }
 
@@ -214,20 +245,25 @@ export async function requestImageOcr(
       throw new DOMException('Aborted', 'AbortError');
     }
     if (browserRes && browserRes.lines.length > 0) {
-      const mapped = mapOcrLinesToOriginalSpace(browserRes.lines, preprocessed);
+      const mapped = repairOcrLinesAccuracy(
+        mapOcrLinesToOriginalSpace(browserRes.lines, preprocessed)
+      );
       const formatted = formatOcrLinesToDocument(mapped, rawCanvas.width, rawCanvas.height);
       return {
         markdown: formatted.markdown,
         plainText: formatted.plainText,
         paragraphs: formatted.paragraphs,
-        language: browserRes.language,
+        lines: mapped,
+        imageWidth: rawCanvas.width,
+        imageHeight: rawCanvas.height,
+        language: detectTextLanguageLocal(formatted.plainText),
         elapsedMs: Math.round(performance.now() - startMs),
         engine: 'TextDetector (端侧超分增强)',
       };
     }
   }
 
-  // 3. Web 模拟桌面预览沙箱兜底（当浏览器未开启实验性 TextDetector 时，精确提取选区内模拟桌面绘制的真实文本坐标）
+  // 3. Web 模拟桌面预览沙箱兜底
   if (sceneContext?.selectionRect && !sceneContext.isCustomScreenFrame) {
     const vw = sceneContext.viewportWidth || (typeof window !== 'undefined' ? window.innerWidth : 1440);
     const vh = sceneContext.viewportHeight || (typeof window !== 'undefined' ? window.innerHeight : 900);
@@ -250,31 +286,31 @@ export async function requestImageOcr(
       markdown: formatted.markdown,
       plainText: formatted.plainText,
       paragraphs: formatted.paragraphs,
+      lines: scaledLines,
+      imageWidth: imgW,
+      imageHeight: imgH,
       language: detectTextLanguageLocal(formatted.plainText),
       elapsedMs: Math.round(performance.now() - startMs),
-      engine: '本地画布空间文本提取 (Web 预览)',
+      engine: '本地画布空间文本提取',
     };
   }
 
   throw new Error(
-    '当前浏览器内核不支持本地离线 OCR；在 Windows 桌面端将直接调用系统内置 Windows.Media.Ocr 超分增强引擎，完全离线、免密钥。'
+    '当前浏览器内核不支持本地离线 OCR；在 Windows 桌面端将直接调用系统内置 Windows.Media.Ocr 双引擎超分识别。'
   );
 }
 
 /**
- * 纯本地离线原位翻译：先执行超分增强 OCR 定位文字块，再按优先级调用：
- * 1) 已安装的 OPUS-MT 轻量专业包 -> 2) 已就绪的端侧 Translator -> 3) 内置毫秒级离线词典兜底（绝不卡死）
+ * 直接复用已有 OCR 结果执行多级智能翻译（用于「识别 -> 一键翻译」或「切换目标语言」，免去重复 OCR 开销）
  */
-export async function requestImageTranslate(
-  imageDataUrl: string,
+export async function translateOcrResult(
+  ocr: OcrResult,
   targetLang: SupportedLocalLang = 'auto',
+  canvas: HTMLCanvasElement | null = null,
   signal?: AbortSignal,
-  canvasHint?: HTMLCanvasElement | null,
-  sceneContext?: VisionSceneContext
+  options?: { bypassCache?: boolean }
 ): Promise<TranslateImageResult> {
   const startMs = performance.now();
-  const canvas = canvasHint ?? (await dataUrlToCanvas(imageDataUrl, signal));
-  const ocr = await requestImageOcr(imageDataUrl, 'markdown', signal, canvas, sceneContext);
   if (signal?.aborted) {
     throw new DOMException('Aborted', 'AbortError');
   }
@@ -289,51 +325,12 @@ export async function requestImageTranslate(
       blocks: [],
       elapsedMs: Math.round(performance.now() - startMs),
       engine: ocr.engine,
+      ocrResult: ocr,
     };
   }
 
   const candidateTexts = candidateBlocks.map((b) => b.text);
-  let translatedRes: {
-    sourceLang: string;
-    targetLang: string;
-    translations: string[];
-    usedFallbackLexicon?: boolean;
-  } | null = null;
-  let engineLabel = '本地离线 OCR + 端侧翻译';
-
-  if (isTauriDesktopRuntime()) {
-    const packStatus = await raceWithTimeoutAndAbort(
-      captureBridge.getOfflineTranslationPackStatus(),
-      1500,
-      signal
-    ).catch(() => null);
-
-    if (packStatus?.phase === 'ready' && packStatus.runnerReady) {
-      const detectedSrc = detectTextLanguageLocal(candidateTexts.join(' '));
-      const resolvedTarget = resolveTargetLanguage(detectedSrc, targetLang);
-      try {
-        translatedRes = await raceWithTimeoutAndAbort(
-          captureBridge.translateWithLocalPack(detectedSrc, resolvedTarget, candidateTexts),
-          12500,
-          signal,
-          'OPUS-MT 离线翻译响应超时'
-        );
-        engineLabel = 'OPUS-MT 轻量专业翻译包 (100% 离线)';
-      } catch (err) {
-        if ((err as Error)?.name === 'AbortError') throw err;
-        // 本地推理器异常或超时时无缝降级，绝不卡死在 Loading
-        translatedRes = null;
-      }
-    }
-  }
-
-  if (!translatedRes) {
-    const localRes = await translateTextsLocally(candidateTexts, targetLang, signal);
-    translatedRes = localRes;
-    if (localRes.usedFallbackLexicon) {
-      engineLabel = '内置离线词典秒译 (可在设置启用 OPUS-MT 增强包)';
-    }
-  }
+  const smartRes = await translateTextsSmart(candidateTexts, targetLang, signal, options);
 
   if (signal?.aborted) {
     throw new DOMException('Aborted', 'AbortError');
@@ -344,7 +341,7 @@ export async function requestImageTranslate(
     return {
       box: item.box,
       original: item.text,
-      translated: translatedRes.translations[idx] || item.text,
+      translated: smartRes.translations[idx] || item.text,
       bgHex: colors.bgHex,
       fgHex: colors.fgHex,
       align: 'left',
@@ -353,11 +350,36 @@ export async function requestImageTranslate(
   });
 
   return {
-    sourceLang: translatedRes.sourceLang,
-    targetLang: translatedRes.targetLang,
+    sourceLang: smartRes.sourceLang,
+    targetLang: smartRes.targetLang,
     blocks,
     elapsedMs: Math.round(performance.now() - startMs),
-    engine: engineLabel,
-    usedFallbackLexicon: Boolean(translatedRes.usedFallbackLexicon),
+    engine: smartRes.engine,
+    usedFallbackLexicon: smartRes.usedFallbackLexicon,
+    ocrResult: ocr,
+  };
+}
+
+/**
+ * 原位 + 双语对照截图翻译：先执行超分增强双引擎 OCR 定位文字块，再通过多级免密钥神经翻译管线生成原位覆盖与双语对照结果
+ */
+export async function requestImageTranslate(
+  imageDataUrl: string,
+  targetLang: SupportedLocalLang = 'auto',
+  signal?: AbortSignal,
+  canvasHint?: HTMLCanvasElement | null,
+  sceneContext?: VisionSceneContext,
+  existingOcr?: OcrResult | null,
+  options?: { bypassCache?: boolean }
+): Promise<TranslateImageResult> {
+  const startMs = performance.now();
+  const canvas = canvasHint ?? (await dataUrlToCanvas(imageDataUrl, signal));
+  const ocr =
+    existingOcr ??
+    (await requestImageOcr(imageDataUrl, 'markdown', signal, canvas, sceneContext));
+  const res = await translateOcrResult(ocr, targetLang, canvas, signal, options);
+  return {
+    ...res,
+    elapsedMs: Math.round(performance.now() - startMs),
   };
 }

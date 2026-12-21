@@ -1743,6 +1743,19 @@ async fn translate_with_local_pack(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn translate_texts_free_online(
+    source_lang: String,
+    target_lang: String,
+    texts: Vec<String>,
+) -> Result<offline_models::FreeOnlineTranslateResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        offline_models::translate_texts_via_free_endpoints(&source_lang, &target_lang, texts)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<AppNativeState>();
     let initial_autostart = state.backend.get_launch_at_login().unwrap_or(false);
@@ -2116,7 +2129,8 @@ pub fn run() {
             start_download_offline_translation_pack,
             cancel_offline_translation_pack_download,
             delete_offline_translation_pack,
-            translate_with_local_pack
+            translate_with_local_pack,
+            translate_texts_free_online
         ])
         .run(tauri::generate_context!())
         .expect("error while running SnapLite desktop application");

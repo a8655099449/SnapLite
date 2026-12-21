@@ -52,6 +52,7 @@ import {
   resizeRectByHandle,
   type ResizeHandle,
 } from '../utils/geometry';
+import type { SupportedLocalLang } from '../utils/localTranslator';
 import {
   getOrCreatePixelSnapshot,
   samplePixelFromSnapshot,
@@ -66,9 +67,14 @@ import {
   type OcrResult,
 } from '../utils/visionClient';
 import { PixelMagnifier } from './PixelMagnifier';
+import {
+  VisionCompanionPanel,
+  type VisionCompanionTab,
+} from './VisionCompanionPanel';
 
 interface CaptureOverlayProps {
   sourceCanvas: HTMLCanvasElement | null;
+  rawScreenImage?: HTMLImageElement | null;
   capturableWindows: WindowRectInfo[];
   settings: AppSettings;
   initialIntent?: 'capture' | 'record';
@@ -117,6 +123,7 @@ type InteractionState =
 
 export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   sourceCanvas,
+  rawScreenImage = null,
   capturableWindows,
   settings,
   initialIntent = 'capture',
@@ -160,16 +167,18 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   // 内容级吸附层级切换（Tab 在卡片 -> 顶层窗口之间平滑切换）
   const [snapLevelIndex, setSnapLevelIndex] = useState<number>(0);
 
-  // 高精度 OCR 与原位截图翻译状态
+  // 高精度 OCR、图上交互文字框与双语对照伴侣面板状态
   const [ocrLoading, setOcrLoading] = useState<boolean>(false);
   const [ocrResult, setOcrResult] = useState<OcrResult | null>(null);
-  const [ocrMode, setOcrMode] = useState<'markdown' | 'plain'>('markdown');
+  const [hoveredOcrLineIndex, setHoveredOcrLineIndex] = useState<number | null>(null);
   const [translateLoading, setTranslateLoading] = useState<boolean>(false);
   const [translationBlocks, setTranslationBlocks] = useState<TranslationBlock[] | null>(null);
   const [showTranslation, setShowTranslation] = useState<boolean>(true);
-  const [targetLang, setTargetLang] = useState<'auto' | 'zh-CN' | 'en' | 'ja'>('auto');
+  const [targetLang, setTargetLang] = useState<SupportedLocalLang>('auto');
   const [translationEngineNote, setTranslationEngineNote] = useState<string | null>(null);
   const [visionError, setVisionError] = useState<string | null>(null);
+  const [visionPanelOpen, setVisionPanelOpen] = useState<boolean>(false);
+  const [visionTab, setVisionTab] = useState<VisionCompanionTab>('ocr');
 
   const annotationCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const textInputRef = useRef<HTMLInputElement | null>(null);
@@ -439,24 +448,27 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     setSelectedAnnotationId(null);
   }, [selectedAnnotationId, annotations]);
 
-  // 以设备原始像素分辨率无损裁剪选区（杜绝 JPG 0.88 色度抽样劣化小字号 OCR 识别率）
+  // 以设备原始物理像素无损裁剪选区（优先直接裁剪 BitBlt 原生图像，避免混合 DPI 画布二次插值模糊与 JPG 色度抽样劣化）
   const exportCleanSelectionPayload = useCallback((): {
     dataUrl: string;
     canvas: HTMLCanvasElement;
   } | null => {
-    if (!selection || !sourceCanvas) return null;
-    const scaleX = sourceCanvas.width / Math.max(1, viewport.width);
-    const scaleY = sourceCanvas.height / Math.max(1, viewport.height);
+    if (!selection) return null;
+    const useRawImg =
+      rawScreenImage && rawScreenImage.naturalWidth > 0 && rawScreenImage.naturalHeight > 0;
+    const pixelSource: CanvasImageSource | null = useRawImg ? rawScreenImage : sourceCanvas;
+    if (!pixelSource) return null;
+
+    const srcW = useRawImg ? rawScreenImage.naturalWidth : (sourceCanvas?.width ?? 0);
+    const srcH = useRawImg ? rawScreenImage.naturalHeight : (sourceCanvas?.height ?? 0);
+    if (srcW <= 0 || srcH <= 0) return null;
+
+    const scaleX = srcW / Math.max(1, viewport.width);
+    const scaleY = srcH / Math.max(1, viewport.height);
     const sx = Math.max(0, Math.round(selection.x * scaleX));
     const sy = Math.max(0, Math.round(selection.y * scaleY));
-    const sw = Math.max(
-      1,
-      Math.min(sourceCanvas.width - sx, Math.round(selection.width * scaleX))
-    );
-    const sh = Math.max(
-      1,
-      Math.min(sourceCanvas.height - sy, Math.round(selection.height * scaleY))
-    );
+    const sw = Math.max(1, Math.min(srcW - sx, Math.round(selection.width * scaleX)));
+    const sh = Math.max(1, Math.min(srcH - sy, Math.round(selection.height * scaleY)));
 
     const offscreen = document.createElement('canvas');
     offscreen.width = sw;
@@ -464,12 +476,12 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     const ctx = offscreen.getContext('2d', { willReadFrequently: true });
     if (!ctx) return null;
     ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+    ctx.drawImage(pixelSource, sx, sy, sw, sh, 0, 0, sw, sh);
     return {
       dataUrl: offscreen.toDataURL('image/png'),
       canvas: offscreen,
     };
-  }, [selection, sourceCanvas, viewport.width, viewport.height]);
+  }, [selection, rawScreenImage, sourceCanvas, viewport.width, viewport.height]);
 
   const handleRunOcr = useCallback(async () => {
     if (!selection) return;
@@ -489,6 +501,9 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     const ac = new AbortController();
     visionAbortRef.current = ac;
     setVisionError(null);
+    setHoveredOcrLineIndex(null);
+    setVisionTab('ocr');
+    setVisionPanelOpen(true);
     setOcrLoading(true);
     try {
       const res = await requestImageOcr(
@@ -504,13 +519,14 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         }
       );
       setOcrResult(res);
-      setOcrMode('markdown');
-      const textToCopy = res.markdown || res.plainText;
+      const textToCopy = res.plainText || res.markdown;
       if (textToCopy) {
         await navigator.clipboard?.writeText?.(textToCopy).catch(() => {});
-        onNotify(`本地 OCR 完成（${(res.elapsedMs / 1000).toFixed(2)}s），已按文档格式复制到剪贴板`);
+        onNotify(
+          `识别完成（${res.lines?.length ?? 0} 行 · ${(res.elapsedMs / 1000).toFixed(2)}s），已复制到剪贴板，也可直接点选图上文字框`
+        );
       } else {
-        onNotify('未在选区内识别到文字');
+        onNotify('未在选区内识别到清晰文字');
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
@@ -534,9 +550,9 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   ]);
 
   const handleRunTranslate = useCallback(
-    async (langOverride?: 'auto' | 'zh-CN' | 'en' | 'ja') => {
+    async (langOverride?: SupportedLocalLang, forceBypassCache = false) => {
       if (!selection) return;
-      if (translateLoading && !langOverride) {
+      if (translateLoading && !langOverride && !forceBypassCache) {
         visionAbortRef.current?.abort();
         visionAbortRef.current = null;
         setTranslateLoading(false);
@@ -554,6 +570,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       const ac = new AbortController();
       visionAbortRef.current = ac;
       setVisionError(null);
+      setVisionTab('translate');
+      setVisionPanelOpen(true);
       setTranslateLoading(true);
       try {
         const res = await requestImageTranslate(
@@ -566,16 +584,21 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
             viewportWidth: viewport.width,
             viewportHeight: viewport.height,
             isCustomScreenFrame,
-          }
+          },
+          ocrResult,
+          { bypassCache: forceBypassCache }
         );
+        if (res.ocrResult && !ocrResult) {
+          setOcrResult(res.ocrResult);
+        }
         setTranslationBlocks(res.blocks);
         setShowTranslation(true);
         setTranslationEngineNote(
-          res.usedFallbackLexicon ? '离线词典速译' : '神经翻译引擎'
+          res.engine || (res.usedFallbackLexicon ? '本地离线句式引擎' : '神经翻译引擎')
         );
         if (res.blocks.length > 0) {
           onNotify(
-            `已原位翻译 ${res.blocks.length} 处文本（${(res.elapsedMs / 1000).toFixed(1)}s），可直接复制/贴图/保存`
+            `已翻译 ${res.blocks.length} 处文本（${(res.elapsedMs / 1000).toFixed(1)}s），支持右侧面板逐行编辑或直接导出`
           );
         } else {
           onNotify('未在选区内检测到需要翻译的文字');
@@ -596,6 +619,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       selection,
       translateLoading,
       targetLang,
+      ocrResult,
       exportCleanSelectionPayload,
       viewport.width,
       viewport.height,
@@ -603,6 +627,16 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       onNotify,
     ]
   );
+
+  const handleUpdateTranslationBlock = useCallback((index: number, nextTranslated: string) => {
+    setTranslationBlocks((prev) =>
+      prev
+        ? prev.map((blk, idx) =>
+            idx === index ? { ...blk, translated: nextTranslated } : blk
+          )
+        : null
+    );
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -671,6 +705,21 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         if (e.key === 'Escape') {
           e.preventDefault();
           setTextDraft(null);
+        }
+        return;
+      }
+
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.isContentEditable)
+      ) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          activeEl.blur();
         }
         return;
       }
@@ -768,11 +817,14 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     if (e.button === 2) {
       e.preventDefault();
       if (selection) {
+        visionAbortRef.current?.abort();
         setSelection(null);
         setAnnotations([]);
         setOcrResult(null);
+        setHoveredOcrLineIndex(null);
         setTranslationBlocks(null);
         setVisionError(null);
+        setVisionPanelOpen(false);
         setActiveTool('select');
       } else {
         onCancel();
@@ -803,7 +855,13 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       cy <= selection.y + selection.height;
 
     if (!inside && annotations.length === 0 && activeTool === 'select') {
+      visionAbortRef.current?.abort();
       setSelection(null);
+      setOcrResult(null);
+      setHoveredOcrLineIndex(null);
+      setTranslationBlocks(null);
+      setVisionError(null);
+      setVisionPanelOpen(false);
       const nextTargets = settings.autoSnapWindow
         ? findSnapTargetsAtPoint(cx, cy, capturableWindows, contentRegionIndex, true)
         : [];
@@ -935,6 +993,11 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       if (curInteraction.kind === 'moving') {
         const dx = cx - curInteraction.startX;
         const dy = cy - curInteraction.startY;
+        if (Math.abs(dx) + Math.abs(dy) >= 2) {
+          setOcrResult(null);
+          setTranslationBlocks(null);
+          setHoveredOcrLineIndex(null);
+        }
         setSelection(
           clampRectToViewport(
             {
@@ -983,6 +1046,11 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       if (curInteraction.kind === 'resizing') {
         const dx = cx - curInteraction.startX;
         const dy = cy - curInteraction.startY;
+        if (Math.abs(dx) + Math.abs(dy) >= 2) {
+          setOcrResult(null);
+          setTranslationBlocks(null);
+          setHoveredOcrLineIndex(null);
+        }
         setSelection(
           resizeRectByHandle(
             curInteraction.initialRect,
@@ -1088,17 +1156,13 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   const showAnnotationStyleStrip = activeTool !== 'select' || selectedTextItem !== null;
   const toolbarPos = useMemo(() => {
     if (!selection) return null;
-    let estH = 84;
-    if (showAnnotationStyleStrip) estH += 44;
-    if (translationBlocks) estH += 36;
-    if (ocrResult) estH += 178;
-    if (visionError && !ocrResult) estH += 40;
+    const estH = 84 + (showAnnotationStyleStrip ? 44 : 0);
     return computeFloatingToolbarPosition(
       selection,
       { width: 512, height: estH },
       viewport
     );
-  }, [selection, showAnnotationStyleStrip, translationBlocks, ocrResult, visionError, viewport]);
+  }, [selection, showAnnotationStyleStrip, viewport]);
 
   const showMagnifier = magnifierVisible;
 
@@ -1261,6 +1325,64 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
             ref={annotationCanvasRef}
             className="pointer-events-none absolute inset-0 h-full w-full"
           />
+
+          {/* Snow Shot 风格图上可交互 OCR 文字框：悬停与右侧识别面板双向高亮，单击任意文字框直接复制该行 */}
+          {visionPanelOpen &&
+            visionTab === 'ocr' &&
+            activeTool === 'select' &&
+            interaction.kind === 'idle' &&
+            ocrResult?.lines &&
+            ocrResult.lines.length > 0 &&
+            (() => {
+              const imgW = Math.max(1, ocrResult.imageWidth || selection.width);
+              const imgH = Math.max(1, ocrResult.imageHeight || selection.height);
+              const scaleX = selection.width / imgW;
+              const scaleY = selection.height / imgH;
+              return (
+                <div
+                  data-testid="ocr-image-overlay-layer"
+                  className="pointer-events-none absolute inset-0 z-12 overflow-hidden"
+                >
+                  {ocrResult.lines.map((ln, idx) => {
+                    const active = hoveredOcrLineIndex === idx;
+                    const left = Math.max(0, Math.round(ln.x * scaleX) - 2);
+                    const top = Math.max(0, Math.round(ln.y * scaleY) - 1);
+                    const width = Math.min(
+                      selection.width - left,
+                      Math.max(14, Math.round(ln.width * scaleX) + 4)
+                    );
+                    const height = Math.min(
+                      selection.height - top,
+                      Math.max(14, Math.round(ln.height * scaleY) + 2)
+                    );
+                    return (
+                      <button
+                        key={`${idx}_${ln.x}_${ln.y}`}
+                        type="button"
+                        data-testid="ocr-image-line-box"
+                        aria-label={`复制图上识别文字：${ln.text}`}
+                        title={`点击复制：${ln.text}`}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        onMouseEnter={() => setHoveredOcrLineIndex(idx)}
+                        onMouseLeave={() => setHoveredOcrLineIndex(null)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void navigator.clipboard?.writeText?.(ln.text).catch(() => {});
+                          onNotify(`已复制图上文字：${ln.text.slice(0, 28)}${ln.text.length > 28 ? '…' : ''}`);
+                        }}
+                        style={{ left, top, width, height }}
+                        className={`pointer-events-auto absolute cursor-pointer rounded-xs border transition-colors ${
+                          active
+                            ? 'border-sky-400 bg-sky-400/24 shadow-[0_0_0_1px_rgba(56,189,248,0.5)]'
+                            : 'border-sky-400/55 bg-sky-400/8 hover:border-sky-300 hover:bg-sky-400/20'
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+              );
+            })()}
 
           {/* 已选中文字批注的高亮虚线选中框（支持直接拖动改位置、双击二次编辑或按 Del 删除，不写入导出图像） */}
           {selectedTextItem && selectedTextBounds && (
@@ -1670,138 +1792,44 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
               )}
             </div>
           )}
-
-          {/* 原位翻译控制条（切换原图/译文、重选目标语言、清除译文） */}
-          {translationBlocks && (
-            <div
-              data-testid="translation-control-strip"
-              className="flex items-center gap-2 rounded-lg border border-indigo-400/40 bg-white/95 px-2.5 py-1 text-[11px] text-slate-700 shadow-lg backdrop-blur-md dark:border-indigo-500/40 dark:bg-slate-900/95 dark:text-slate-200"
-            >
-              <span className="font-medium text-indigo-600 dark:text-indigo-300">
-                已原位翻译 {translationBlocks.length} 处
-              </span>
-              {translationEngineNote && (
-                <>
-                  <span aria-hidden="true" className="text-slate-400">
-                    ·
-                  </span>
-                  <span className="text-slate-500 dark:text-slate-400">
-                    {translationEngineNote}
-                  </span>
-                </>
-              )}
-              <button
-                type="button"
-                onClick={() => setShowTranslation((prev) => !prev)}
-                className="cursor-pointer rounded bg-indigo-500/15 px-2 py-0.5 font-medium text-indigo-600 hover:bg-indigo-500/25 dark:text-indigo-300"
-              >
-                {showTranslation ? '对比原图' : '显示译文'}
-              </button>
-              <select
-                aria-label="翻译目标语言"
-                value={targetLang}
-                onChange={(e) => {
-                  const val = e.target.value as 'auto' | 'zh-CN' | 'en' | 'ja';
-                  void handleRunTranslate(val);
-                }}
-                className="cursor-pointer rounded border border-slate-300 bg-transparent px-1.5 py-0.5 text-[11px] outline-none dark:border-slate-700"
-              >
-                <option value="auto" className="dark:bg-slate-900">智能互译</option>
-                <option value="zh-CN" className="dark:bg-slate-900">简体中文</option>
-                <option value="en" className="dark:bg-slate-900">English</option>
-                <option value="ja" className="dark:bg-slate-900">日本語</option>
-              </select>
-              <button
-                type="button"
-                aria-label="清除译文层"
-                onClick={() => {
-                  setTranslationBlocks(null);
-                  setTranslationEngineNote(null);
-                }}
-                className="cursor-pointer rounded px-1.5 py-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-              >
-                清除
-              </button>
-            </div>
-          )}
-
-          {/* OCR 文档识别预览条（已自动复制剪贴板，支持一键切 Markdown / 纯文本重复制） */}
-          {ocrResult && (
-            <div
-              data-testid="ocr-result-panel"
-              className="w-[460px] max-w-[92vw] rounded-lg border border-sky-400/40 bg-white/97 p-2.5 text-xs text-slate-800 shadow-xl backdrop-blur-md dark:border-sky-500/35 dark:bg-slate-900/97 dark:text-slate-100"
-            >
-              <div className="mb-1.5 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <ScanText className="h-3.5 w-3.5 text-sky-500" />
-                  <span className="font-medium">OCR 结果（已复制剪贴板）</span>
-                </div>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOcrMode('markdown');
-                      void navigator.clipboard?.writeText?.(ocrResult.markdown).catch(() => {});
-                      onNotify('已复制 Markdown 格式文档');
-                    }}
-                    className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] ${
-                      ocrMode === 'markdown'
-                        ? 'bg-sky-500/20 font-medium text-sky-600 dark:text-sky-300'
-                        : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    Markdown
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOcrMode('plain');
-                      void navigator.clipboard?.writeText?.(ocrResult.plainText).catch(() => {});
-                      onNotify('已复制纯文本');
-                    }}
-                    className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] ${
-                      ocrMode === 'plain'
-                        ? 'bg-sky-500/20 font-medium text-sky-600 dark:text-sky-300'
-                        : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    纯文本
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="关闭 OCR 预览"
-                    onClick={() => setOcrResult(null)}
-                    className="cursor-pointer rounded p-0.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              </div>
-              <pre className="max-h-28 overflow-auto whitespace-pre-wrap rounded border border-slate-200 bg-slate-50 p-2 font-mono text-[11px] leading-relaxed text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
-                {ocrMode === 'markdown' ? ocrResult.markdown : ocrResult.plainText}
-              </pre>
-            </div>
-          )}
-
-          {/* OCR / 翻译错误提示 */}
-          {visionError && !ocrResult && (
-            <div
-              data-testid="vision-error-banner"
-              className="flex max-w-[440px] items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-50/95 px-3 py-1.5 text-[11px] text-amber-800 shadow-lg dark:bg-amber-950/90 dark:text-amber-200"
-            >
-              <span className="min-w-0 flex-1 leading-snug">{visionError}</span>
-              <button
-                type="button"
-                aria-label="关闭提示"
-                onClick={() => setVisionError(null)}
-                className="shrink-0 cursor-pointer rounded p-0.5 hover:bg-amber-500/15"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </div>
-          )}
         </div>
       )}
+
+      {/* Snow Shot 风格右侧独立可拖拽「文字识别 / 双语翻译」伴侣窗口（彻底解放底部浮动工具栏空间） */}
+      {selection &&
+        interaction.kind === 'idle' &&
+        (visionPanelOpen || ocrLoading || translateLoading || Boolean(visionError)) && (
+          <VisionCompanionPanel
+            selection={selection}
+            viewport={viewport}
+            activeTab={visionTab}
+            onChangeTab={setVisionTab}
+            ocrLoading={ocrLoading}
+            ocrResult={ocrResult}
+            hoveredOcrLineIndex={hoveredOcrLineIndex}
+            onHoverOcrLine={setHoveredOcrLineIndex}
+            onRunOcr={() => void handleRunOcr()}
+            translateLoading={translateLoading}
+            translationBlocks={translationBlocks}
+            onUpdateTranslationBlock={handleUpdateTranslationBlock}
+            showInPlaceTranslation={showTranslation}
+            onToggleInPlaceTranslation={() => setShowTranslation((prev) => !prev)}
+            targetLang={targetLang}
+            onChangeTargetLang={(nextLang) => void handleRunTranslate(nextLang)}
+            onRetranslate={() => void handleRunTranslate(undefined, true)}
+            translationEngineNote={translationEngineNote}
+            visionError={visionError}
+            onClose={() => {
+              visionAbortRef.current?.abort();
+              setOcrLoading(false);
+              setTranslateLoading(false);
+              setVisionError(null);
+              setHoveredOcrLineIndex(null);
+              setVisionPanelOpen(false);
+            }}
+            onNotify={onNotify}
+          />
+        )}
 
       {/* 鼠标旁像素级放大镜 */}
       {showMagnifier && (

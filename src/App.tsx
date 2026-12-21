@@ -1863,6 +1863,7 @@ export default function App() {
       {captureOverlayState.open && (
         <CaptureOverlay
           sourceCanvas={desktopCanvasRef.current}
+          rawScreenImage={customScreenFrame}
           capturableWindows={capturableWindows}
           settings={settings}
           initialIntent={captureOverlayState.intent}

@@ -2876,17 +2876,7 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
     }
 
     fn send_scroll_wheel_at(&self, x: i32, y: i32, delta: i32) -> PlatformResult<()> {
-        unsafe {
-            let mut prev_pt = POINT::default();
-            let had_prev = GetCursorPos(&mut prev_pt) != 0;
-            let _ = SetCursorPos(x, y);
-            mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta as DWORD, 0);
-            // 若用户光标原本在右侧预览控制面板或选区外，投递滚轮后立即归位，避免抢夺鼠标导致无法点击「复制完成/暂停」
-            if had_prev && ((prev_pt.x - x).abs() > 24 || (prev_pt.y - y).abs() > 24) {
-                thread::sleep(Duration::from_millis(6));
-                let _ = SetCursorPos(prev_pt.x, prev_pt.y);
-            }
-        }
+        deliver_win32_scroll_wheel_at(x, y, delta);
         Ok(())
     }
 
@@ -3243,6 +3233,7 @@ fn force_activate_win32_overlay(raw_hwnd: isize, rect: CaptureRect) {
     disable_win32_dwm_transitions(raw_hwnd);
     unsafe {
         let hwnd = raw_hwnd as HWND;
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
         if IsIconic(hwnd) != 0 {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -3314,6 +3305,8 @@ fn position_win32_overlay_no_activate(raw_hwnd: isize, rect: CaptureRect) {
     disable_win32_dwm_transitions(raw_hwnd);
     unsafe {
         let hwnd = raw_hwnd as HWND;
+        // 长截图预览小窗开启 WDA_EXCLUDEFROMCAPTURE，即使全屏选区与预览面板重叠也绝不污染 BitBlt 抓帧
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         if IsIconic(hwnd) != 0 {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -3336,6 +3329,7 @@ fn hide_win32_overlay(raw_hwnd: isize) {
     disable_win32_dwm_transitions(raw_hwnd);
     unsafe {
         let hwnd = raw_hwnd as HWND;
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
         let _ = SetWindowPos(
             hwnd,
             HWND_NOTOPMOST,
@@ -3346,6 +3340,131 @@ fn hide_win32_overlay(raw_hwnd: isize) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
         );
         let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// 参考 Snow Shot `scrollinput.cpp`：沿 Z 序向下枚举选区坐标下方的真实目标窗口（自动跳过自身覆盖层/穿透窗/DWM 隐藏窗）并钻取最深子控件
+fn find_scrollable_target_window_at(x: i32, y: i32) -> (HWND, bool) {
+    unsafe {
+        let cur_pid = GetCurrentProcessId();
+        let mut cur = GetTopWindow(0);
+        let mut steps = 0usize;
+
+        while cur != 0 && steps < 512 {
+            steps += 1;
+            let next = GetWindow(cur, GW_HWNDNEXT);
+
+            if IsWindowVisible(cur) == 0 || IsIconic(cur) != 0 || IsWindowEnabled(cur) == 0 {
+                cur = next;
+                continue;
+            }
+
+            let mut pid: DWORD = 0;
+            GetWindowThreadProcessId(cur, &mut pid);
+            if pid == cur_pid {
+                cur = next;
+                continue;
+            }
+
+            let ex = get_window_ex_style(cur) as DWORD;
+            if (ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT) {
+                cur = next;
+                continue;
+            }
+
+            let mut cloaked: DWORD = 0;
+            let hr = DwmGetWindowAttribute(
+                cur,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut DWORD) as *mut c_void,
+                std::mem::size_of::<DWORD>() as DWORD,
+            );
+            if hr == 0 && cloaked != 0 {
+                cur = next;
+                continue;
+            }
+
+            let mut rc = RECT::default();
+            if GetWindowRect(cur, &mut rc) == 0
+                || x < rc.left
+                || x >= rc.right
+                || y < rc.top
+                || y >= rc.bottom
+            {
+                cur = next;
+                continue;
+            }
+
+            let mut cls_buf = [0u16; 96];
+            let cls_len = GetClassNameW(cur, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            let cls_name = if cls_len > 0 {
+                String::from_utf16_lossy(&cls_buf[..cls_len as usize])
+            } else {
+                String::new()
+            };
+
+            if cls_name == "Progman" || cls_name == "WorkerW" || cls_name == "Shell_TrayWnd" {
+                cur = next;
+                continue;
+            }
+
+            // Chromium / Firefox / WinUI / UWP 容器依赖指针线程物理滚轮路由，经典 Win32/Qt/WPF 子控件可直接后台接收 WM_MOUSEWHEEL
+            let prefers_physical_wheel = cls_name.starts_with("Chrome_WidgetWin_")
+                || cls_name == "MozillaWindowClass"
+                || cls_name == "ApplicationFrameWindow"
+                || cls_name == "WinUIDesktopWin32WindowClass"
+                || cls_name == "Windows.UI.Core.CoreWindow";
+
+            let mut deep = cur;
+            for _ in 0..16 {
+                let mut client_pt = POINT { x, y };
+                if ScreenToClient(deep, &mut client_pt) == 0 {
+                    break;
+                }
+                let child = ChildWindowFromPointEx(
+                    deep,
+                    client_pt,
+                    CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+                );
+                if child == 0 || child == deep {
+                    break;
+                }
+                deep = child;
+            }
+
+            return (deep, prefers_physical_wheel);
+        }
+
+        (0, true)
+    }
+}
+
+fn deliver_win32_scroll_wheel_at(x: i32, y: i32, delta: i32) {
+    unsafe {
+        let mut prev_pt = POINT::default();
+        let had_prev = GetCursorPos(&mut prev_pt) != 0;
+        let cursor_far = had_prev && ((prev_pt.x - x).abs() > 24 || (prev_pt.y - y).abs() > 24);
+        let (target_hwnd, prefers_physical_wheel) = find_scrollable_target_window_at(x, y);
+
+        // 当用户鼠标停留在右侧控制面板上且底层为标准 Win32 / WPF / Qt 窗口时，直接向最深子控件后台投递 WM_MOUSEWHEEL，零光标抖动
+        if target_hwnd != 0 && !prefers_physical_wheel && cursor_far {
+            let wparam = ((delta as i16 as u16 as u32) << 16) as WPARAM;
+            let packed_xy = (((y as i16 as u16 as u32) << 16) | (x as i16 as u16 as u32)) as i32;
+            let lparam = packed_xy as isize as LPARAM;
+            if PostMessageW(target_hwnd, WM_MOUSEWHEEL, wparam, lparam) != 0 {
+                return;
+            }
+        }
+
+        // Chromium / Electron / 浏览器 / WinUI 窗口或鼠标已在选区内：使用高速光标定位 + 硬件级滚轮事件并在 8ms 内无感归位
+        if cursor_far || !had_prev {
+            let _ = SetCursorPos(x, y);
+        }
+        mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta as DWORD, 0);
+        if cursor_far {
+            thread::sleep(Duration::from_millis(8));
+            let _ = SetCursorPos(prev_pt.x, prev_pt.y);
+        }
     }
 }
 
@@ -3449,6 +3568,7 @@ fn ensure_recording_border_sender() -> &'static mpsc::Sender<RecordingBorderCmd>
                             RECORDING_BORDER_ALPHA,
                             LWA_ALPHA,
                         );
+                        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
                     }
                     *slot = hwnd;
                 }
@@ -4011,6 +4131,76 @@ if ($bitmap.BitmapPixelFormat -ne [Windows.Graphics.Imaging.BitmapPixelFormat]::
   $bitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bitmap, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8)
 }
 
+function Convert-OcrLines($res) {
+  $list = New-Object System.Collections.Generic.List[object]
+  if (-not $res) { return $list }
+  foreach ($line in $res.Lines) {
+    $minX = [double]::PositiveInfinity
+    $minY = [double]::PositiveInfinity
+    $maxX = 0.0
+    $maxY = 0.0
+    $words = New-Object System.Collections.Generic.List[object]
+    foreach ($word in $line.Words) {
+      $r = $word.BoundingRect
+      if ($r.X -lt $minX) { $minX = $r.X }
+      if ($r.Y -lt $minY) { $minY = $r.Y }
+      if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
+      if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+      $words.Add([ordered]@{
+        text = $word.Text
+        x = [math]::Round($r.X, 1)
+        y = [math]::Round($r.Y, 1)
+        width = [math]::Round($r.Width, 1)
+        height = [math]::Round($r.Height, 1)
+      })
+    }
+    if ($words.Count -eq 0) { continue }
+    $list.Add([ordered]@{
+      text = $line.Text
+      x = [math]::Round($minX, 1)
+      y = [math]::Round($minY, 1)
+      width = [math]::Round([math]::Max(1.0, $maxX - $minX), 1)
+      height = [math]::Round([math]::Max(1.0, $maxY - $minY), 1)
+      words = $words
+    })
+  }
+  return $list
+}
+
+$avail = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+$cjkEngine = $null
+$cjkPrefixes = @('zh-hans', 'zh-cn', 'zh-sg', 'zh-hant', 'zh-tw', 'zh-hk', 'zh', 'ja', 'ko')
+foreach ($pref in $cjkPrefixes) {
+  foreach ($langItem in $avail) {
+    if ($langItem.LanguageTag.ToLowerInvariant().StartsWith($pref)) {
+      $cjkEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langItem)
+      if ($cjkEngine) { break }
+    }
+  }
+  if ($cjkEngine) { break }
+}
+
+$latinEngine = $null
+$latinPrefixes = @('en-us', 'en-gb', 'en-au', 'en-ca', 'en')
+foreach ($pref in $latinPrefixes) {
+  foreach ($langItem in $avail) {
+    if ($langItem.LanguageTag.ToLowerInvariant().StartsWith($pref)) {
+      $latinEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langItem)
+      if ($latinEngine) { break }
+    }
+  }
+  if ($latinEngine) { break }
+}
+if (-not $latinEngine) {
+  foreach ($langItem in $avail) {
+    $tag = $langItem.LanguageTag.ToLowerInvariant()
+    if (-not ($tag.StartsWith('zh') -or $tag.StartsWith('ja') -or $tag.StartsWith('ko') -or $tag.StartsWith('ar') -or $tag.StartsWith('he') -or $tag.StartsWith('th') -or $tag.StartsWith('hi') -or $tag.StartsWith('ru'))) {
+      $latinEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langItem)
+      if ($latinEngine) { break }
+    }
+  }
+}
+
 $engine = $null
 if ($env:SNAPLITE_OCR_LANG) {
   try {
@@ -4020,64 +4210,29 @@ if ($env:SNAPLITE_OCR_LANG) {
     }
   } catch {}
 }
-# 优先选用已安装的中文/中日韩双语引擎（Windows 中文 OCR 引擎原生同时高精度识别中英文与代码，而纯 en-US 引擎会把中文识别为乱码符号）
-if (-not $engine) {
-  $avail = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
-  $preferredPrefixes = @('zh-hans', 'zh-cn', 'zh-sg', 'zh-hant', 'zh-tw', 'zh-hk', 'zh', 'ja', 'ko')
-  foreach ($pref in $preferredPrefixes) {
-    foreach ($langItem in $avail) {
-      if ($langItem.LanguageTag.ToLowerInvariant().StartsWith($pref)) {
-        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langItem)
-        if ($engine) { break }
-      }
-    }
-    if ($engine) { break }
-  }
-}
+if (-not $engine) { $engine = $cjkEngine }
+if (-not $engine) { $engine = $latinEngine }
 if (-not $engine) {
   $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
 }
-if (-not $engine) {
-  $availFallback = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
-  if ($availFallback.Count -gt 0) {
-    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($availFallback[0])
-  }
+if (-not $engine -and $avail.Count -gt 0) {
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($avail[0])
 }
 if (-not $engine) {
   throw 'NO_WINDOWS_OCR_LANGUAGE_PACK'
 }
 
 $ocrResult = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-$lines = New-Object System.Collections.Generic.List[object]
-foreach ($line in $ocrResult.Lines) {
-  $minX = [double]::PositiveInfinity
-  $minY = [double]::PositiveInfinity
-  $maxX = 0.0
-  $maxY = 0.0
-  $words = New-Object System.Collections.Generic.List[object]
-  foreach ($word in $line.Words) {
-    $r = $word.BoundingRect
-    if ($r.X -lt $minX) { $minX = $r.X }
-    if ($r.Y -lt $minY) { $minY = $r.Y }
-    if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
-    if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
-    $words.Add([ordered]@{
-      text = $word.Text
-      x = [math]::Round($r.X, 1)
-      y = [math]::Round($r.Y, 1)
-      width = [math]::Round($r.Width, 1)
-      height = [math]::Round($r.Height, 1)
-    })
-  }
-  if ($words.Count -eq 0) { continue }
-  $lines.Add([ordered]@{
-    text = $line.Text
-    x = [math]::Round($minX, 1)
-    y = [math]::Round($minY, 1)
-    width = [math]::Round([math]::Max(1.0, $maxX - $minX), 1)
-    height = [math]::Round([math]::Max(1.0, $maxY - $minY), 1)
-    words = $words
-  })
+$lines = Convert-OcrLines $ocrResult
+
+$latinLang = $null
+$latinLines = New-Object System.Collections.Generic.List[object]
+if ($latinEngine -and ($engine.RecognizerLanguage.LanguageTag.ToLowerInvariant() -ne $latinEngine.RecognizerLanguage.LanguageTag.ToLowerInvariant())) {
+  try {
+    $latinOcrResult = Await ($latinEngine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    $latinLines = Convert-OcrLines $latinOcrResult
+    $latinLang = $latinEngine.RecognizerLanguage.LanguageTag
+  } catch {}
 }
 
 $payload = [ordered]@{
@@ -4085,6 +4240,8 @@ $payload = [ordered]@{
   imageWidth = [int]$decoder.PixelWidth
   imageHeight = [int]$decoder.PixelHeight
   lines = $lines
+  latinLanguage = $latinLang
+  latinLines = $latinLines
 }
 $payload | ConvertTo-Json -Depth 6 -Compress
 "#;
@@ -4195,6 +4352,8 @@ $payload | ConvertTo-Json -Depth 6 -Compress
             image_width: 0,
             image_height: 0,
             lines: Vec::new(),
+            latin_language: None,
+            latin_lines: Vec::new(),
         });
     }
 
