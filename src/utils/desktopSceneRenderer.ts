@@ -412,3 +412,122 @@ export function renderSimulatedDesktopToCanvas(
   ctx.restore();
   return windows;
 }
+
+/**
+ * 在浏览器 Web 预览模式下（当无实验性 TextDetector 时），根据用户实际框选的选区坐标
+ * 精确计算与内置模拟桌面各窗口真实绘制文本行的交集并转换为选区局部坐标（零网络、1:1 对齐画面）
+ */
+export function extractSimulatedSceneOcrLines(
+  viewportWidth: number,
+  viewportHeight: number,
+  selection: { x: number; y: number; width: number; height: number }
+): Array<{ text: string; x: number; y: number; width: number; height: number }> {
+  const windows = getSimulatedDesktopWindows(viewportWidth, viewportHeight);
+  const absLines: Array<{ text: string; x: number; y: number; width: number; height: number }> = [];
+
+  for (const win of windows) {
+    const { x, y, width: w, height: h } = win.rect;
+    absLines.push({
+      text: win.title,
+      x: x + 68,
+      y: y + 9,
+      width: Math.min(w - 78, Math.max(115, Math.ceil(win.title.length * 7.6) + 10)),
+      height: 17,
+    });
+
+    if (win.id === 'win-code-editor') {
+      const codeStrings = [
+        'export interface PlatformCaptureBackend {',
+        '  captureScreen(rect?: CaptureRect): Promise<CaptureFrame>;',
+        '  listCapturableWindows(): Promise<WindowRectInfo[]>;',
+        '  pinImage(payload: PinPayload): Promise<{ pinId: string }>;',
+        '  startRecording(opts: RecordOpts): Promise<{ sessionId: string }>;',
+        '  stopRecording(id: string): Promise<RecordingSummary>;',
+        '}',
+        '',
+        '// Native Win32 Layered Pin · Zero Multi-WebView Overhead',
+        'const WARM_OVERLAY_POPUP_BUDGET_MS = 50;',
+        'const TARGET_BUNDLE_MAX_MB = 2.5;',
+      ];
+      const visibleRows = Math.floor((h - 56) / 24);
+      codeStrings.slice(0, visibleRows).forEach((str, idx) => {
+        if (!str.trim()) return;
+        absLines.push({
+          text: str,
+          x: x + 54,
+          y: y + 47 + idx * 24,
+          width: Math.min(w - 62, Math.max(60, Math.ceil(str.length * 7.85) + 10)),
+          height: 17,
+        });
+      });
+    } else if (win.id === 'win-profiler') {
+      absLines.push({
+        text: 'Warm Overlay Latency: 18 ms · Pin RAM: 3.1 MB',
+        x: x + 18,
+        y: y + 43,
+        width: Math.min(w - 32, 322),
+        height: 17,
+      });
+    } else if (win.id === 'win-terminal') {
+      const termLines = [
+        '$ cargo build --release --target x86_64-pc-windows-msvc',
+        'Compiling snaplite-platform v0.1.0 (src-tauri)',
+        'Compiling gif v0.13.1 (streaming encoder)',
+        'Linking Win32 Layered Pin & MediaFoundation H.264...',
+        'Finished release [optimized + lto] in 4.18s',
+        'Binary Size: 2.34 MB (WebView2 Shared Runtime)',
+      ];
+      const maxLines = Math.floor((h - 54) / 22);
+      termLines.slice(0, maxLines).forEach((str, idx) => {
+        absLines.push({
+          text: str,
+          x: x + 16,
+          y: y + 43 + idx * 22,
+          width: Math.min(w - 28, Math.max(90, Math.ceil(str.length * 7.55) + 10)),
+          height: 16,
+        });
+      });
+    } else if (win.id === 'win-palette') {
+      const swatches = ['#0EA5E9', '#10B981', '#F59E0B', '#EF4444', '#6366F1'];
+      const pad = 16;
+      const gap = 10;
+      const cardW = Math.floor((w - pad * 2 - gap * (swatches.length - 1)) / swatches.length);
+      const cardH = Math.max(66, Math.min(118, h - 76));
+      swatches.forEach((hex, i) => {
+        absLines.push({
+          text: hex,
+          x: x + pad + i * (cardW + gap),
+          y: y + 50 + cardH + 4,
+          width: Math.max(46, cardW),
+          height: 14,
+        });
+      });
+    }
+  }
+
+  const sx0 = selection.x;
+  const sy0 = selection.y;
+  const sx1 = selection.x + selection.width;
+  const sy1 = selection.y + selection.height;
+
+  const localLines: Array<{ text: string; x: number; y: number; width: number; height: number }> = [];
+  for (const ln of absLines) {
+    const lx0 = Math.max(sx0, ln.x);
+    const ly0 = Math.max(sy0, ln.y);
+    const lx1 = Math.min(sx1, ln.x + ln.width);
+    const ly1 = Math.min(sy1, ln.y + ln.height);
+    const interW = lx1 - lx0;
+    const interH = ly1 - ly0;
+    if (interW >= Math.min(28, ln.width * 0.35) && interH >= ln.height * 0.5) {
+      localLines.push({
+        text: ln.text,
+        x: Math.max(0, Math.round(lx0 - sx0)),
+        y: Math.max(0, Math.round(ly0 - sy0)),
+        width: Math.max(12, Math.round(interW)),
+        height: Math.max(10, Math.round(interH)),
+      });
+    }
+  }
+
+  return localLines;
+}

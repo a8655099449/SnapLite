@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fs::{self, File};
-use std::io::{BufWriter, Cursor};
+use std::io::{BufWriter, Cursor, Read};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -2877,8 +2877,15 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
 
     fn send_scroll_wheel_at(&self, x: i32, y: i32, delta: i32) -> PlatformResult<()> {
         unsafe {
+            let mut prev_pt = POINT::default();
+            let had_prev = GetCursorPos(&mut prev_pt) != 0;
             let _ = SetCursorPos(x, y);
             mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta as DWORD, 0);
+            // 若用户光标原本在右侧预览控制面板或选区外，投递滚轮后立即归位，避免抢夺鼠标导致无法点击「复制完成/暂停」
+            if had_prev && ((prev_pt.x - x).abs() > 24 || (prev_pt.y - y).abs() > 24) {
+                thread::sleep(Duration::from_millis(6));
+                let _ = SetCursorPos(prev_pt.x, prev_pt.y);
+            }
         }
         Ok(())
     }
@@ -3984,11 +3991,15 @@ $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-O
 function Await($WinRtTask, $ResultType) {
   $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
   $netTask = $asTask.Invoke($null, @($WinRtTask))
-  $netTask.Wait(-1) | Out-Null
+  if (-not $netTask.Wait(11000)) {
+    throw 'WINDOWS_OCR_TIMEOUT'
+  }
   return $netTask.Result
 }
 [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null
 [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.SoftwareBitmap,Windows.Graphics.Imaging,ContentType=WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapPixelFormat,Windows.Graphics.Imaging,ContentType=WindowsRuntime] | Out-Null
 [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null
 [Windows.Globalization.Language,Windows.Globalization,ContentType=WindowsRuntime] | Out-Null
 
@@ -3996,6 +4007,9 @@ $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:SNAPLITE
 $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
 $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
 $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+if ($bitmap.BitmapPixelFormat -ne [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8) {
+  $bitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bitmap, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8)
+}
 
 $engine = $null
 if ($env:SNAPLITE_OCR_LANG) {
@@ -4006,18 +4020,27 @@ if ($env:SNAPLITE_OCR_LANG) {
     }
   } catch {}
 }
+# 优先选用已安装的中文/中日韩双语引擎（Windows 中文 OCR 引擎原生同时高精度识别中英文与代码，而纯 en-US 引擎会把中文识别为乱码符号）
+if (-not $engine) {
+  $avail = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+  $preferredPrefixes = @('zh-hans', 'zh-cn', 'zh-sg', 'zh-hant', 'zh-tw', 'zh-hk', 'zh', 'ja', 'ko')
+  foreach ($pref in $preferredPrefixes) {
+    foreach ($langItem in $avail) {
+      if ($langItem.LanguageTag.ToLowerInvariant().StartsWith($pref)) {
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langItem)
+        if ($engine) { break }
+      }
+    }
+    if ($engine) { break }
+  }
+}
 if (-not $engine) {
   $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
 }
 if (-not $engine) {
-  foreach ($code in @('zh-Hans-CN', 'zh-CN', 'en-US')) {
-    try {
-      $fallback = [Windows.Globalization.Language]::new($code)
-      if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($fallback)) {
-        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($fallback)
-        if ($engine) { break }
-      }
-    } catch {}
+  $availFallback = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+  if ($availFallback.Count -gt 0) {
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($availFallback[0])
   }
 }
 if (-not $engine) {
@@ -4078,6 +4101,8 @@ $payload | ConvertTo-Json -Depth 6 -Compress
         ps_script,
     ])
     .env("SNAPLITE_OCR_PATH", &temp_path)
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
     .creation_flags(CREATE_NO_WINDOW);
 
     if let Some(lang) = preferred_lang {
@@ -4087,17 +4112,73 @@ $payload | ConvertTo-Json -Depth 6 -Compress
         }
     }
 
-    let output = cmd.output();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(PlatformError::InternalError(format!(
+                "spawn powershell ocr failed: {e}"
+            )));
+        }
+    };
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(14);
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(PlatformError::InternalError(
+                        "Windows 本地离线 OCR 响应超时，请缩小选区后重试。".into(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                break Err(PlatformError::InternalError(format!(
+                    "wait powershell ocr failed: {e}"
+                )));
+            }
+        }
+    };
+
     let _ = fs::remove_file(&temp_path);
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let status = exit_status?;
 
-    let output = output
-        .map_err(|e| PlatformError::InternalError(format!("spawn powershell ocr failed: {e}")))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         if stderr.contains("NO_WINDOWS_OCR_LANGUAGE_PACK") {
             return Err(PlatformError::InternalError(
                 "未检测到 Windows 系统离线 OCR 语言包，请在系统设置「时间和语言 -> 语言」中安装中文或英文语言包后重试。".into(),
+            ));
+        }
+        if stderr.contains("WINDOWS_OCR_TIMEOUT") {
+            return Err(PlatformError::InternalError(
+                "Windows 本地离线 OCR 引擎处理超时，请缩小选区后重试。".into(),
             ));
         }
         return Err(PlatformError::InternalError(format!(
@@ -4106,7 +4187,7 @@ $payload | ConvertTo-Json -Depth 6 -Compress
         )));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let json_text = stdout.trim();
     if json_text.is_empty() {
         return Ok(LocalOcrResult {

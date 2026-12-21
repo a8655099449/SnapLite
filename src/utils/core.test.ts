@@ -43,10 +43,20 @@ import {
 import {
   formatOcrLinesToDocument,
   normalizeOcrLineText,
+  splitWideGapLines,
 } from './ocrLayoutFormatter';
 import {
+  computeOcrPreprocessPlan,
+  enhanceRgbaForOcr,
+  mapOcrLinesToOriginalSpace,
+} from './ocrPreprocessor';
+import { extractSimulatedSceneOcrLines } from './desktopSceneRenderer';
+import {
   detectTextLanguageLocal,
+  raceWithTimeoutAndAbort,
   resolveTargetLanguage,
+  translateTextsLocally,
+  translateTextsWithBuiltinLexicon,
 } from './localTranslator';
 import {
   LIGHTWEIGHT_TRANSLATION_PACK,
@@ -1252,4 +1262,143 @@ test('offlineModelManager validates HTTPS mirrors, builds fallback list, formats
   assert.ok(appTsx.includes('shouldAutoTriggerSilentDownload'));
 });
 
+test('ocrPreprocessor upscales small UI crops, inverts dark backgrounds, and maps coordinates back 1:1', () => {
+  // 1. 小尺寸 UI 截图自动 3x 超分 + 24px 静默白边
+  const smallPlan = computeOcrPreprocessPlan(220, 90, 24);
+  assert.equal(smallPlan.scale, 3);
+  assert.equal(smallPlan.targetWidth, 220 * 3 + 48);
+  assert.equal(smallPlan.targetHeight, 90 * 3 + 48);
 
+  // 中等选区自动 2x 超分
+  const midPlan = computeOcrPreprocessPlan(640, 460, 24);
+  assert.equal(midPlan.scale, 2);
+
+  // 2. 深色模式背景自动反相为白底黑字（消除暗色 IDE/终端截图识别率极差问题）
+  const w = 8;
+  const h = 8;
+  const darkRgba = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i += 1) {
+    const isGlyph = i === 27 || i === 28;
+    // 背景深灰 #121826，文字亮青蓝 #38BDF8
+    darkRgba[i * 4] = isGlyph ? 56 : 18;
+    darkRgba[i * 4 + 1] = isGlyph ? 189 : 24;
+    darkRgba[i * 4 + 2] = isGlyph ? 248 : 38;
+    darkRgba[i * 4 + 3] = 255;
+  }
+  const stats = enhanceRgbaForOcr(darkRgba, w, h);
+  assert.equal(stats.invertedDarkBg, true);
+  // 反相拉伸后：原本深色背景像素变为纯白 (255)，原本亮蓝字形像素变为深黑 (< 60)
+  assert.equal(darkRgba[0], 255);
+  assert.ok(darkRgba[27 * 4] < 60, `Expected glyph luma < 60, got ${darkRgba[27 * 4]}`);
+
+  // 3. 坐标反算严格对齐原图空间
+  const unmapped = mapOcrLinesToOriginalSpace(
+    [
+      {
+        text: 'Warm Overlay',
+        x: 24 + 30 * 3,
+        y: 24 + 12 * 3,
+        width: 120 * 3,
+        height: 16 * 3,
+      },
+    ],
+    smallPlan
+  );
+  assert.equal(unmapped[0].x, 30);
+  assert.equal(unmapped[0].y, 12);
+  assert.equal(unmapped[0].width, 120);
+  assert.equal(unmapped[0].height, 16);
+});
+
+test('splitWideGapLines splits merged multi-column OCR lines and simulated desktop spatial OCR extracts text lines', () => {
+  const split = splitWideGapLines([
+    {
+      text: 'Binary Size   < 4.2 MB',
+      x: 20,
+      y: 40,
+      width: 260,
+      height: 18,
+      words: [
+        { text: 'Binary', x: 20, y: 40, width: 46, height: 18 },
+        { text: 'Size', x: 72, y: 40, width: 32, height: 18 },
+        { text: '< 4.2 MB', x: 210, y: 40, width: 70, height: 18 },
+      ],
+    },
+  ]);
+  assert.equal(split.length, 2);
+  assert.equal(split[0].text, 'Binary Size');
+  assert.equal(split[1].text, '< 4.2 MB');
+
+  const sceneLines = extractSimulatedSceneOcrLines(1440, 900, {
+    x: 40,
+    y: 40,
+    width: 1320,
+    height: 800,
+  });
+  assert.ok(sceneLines.length >= 6);
+  assert.ok(sceneLines.some((l) => l.text.includes('PlatformCaptureBackend')));
+  assert.ok(sceneLines.some((l) => l.text.includes('Warm Overlay Latency')));
+
+  const multiWinDoc = formatOcrLinesToDocument(sceneLines, 1320, 800);
+  // 左侧代码与右侧监控标题必须分栏独立还原，绝不可串在同一行
+  assert.equal(
+    multiWinDoc.markdown.includes('PlatformCaptureBackend { Warm Overlay Latency'),
+    false
+  );
+  assert.ok(multiWinDoc.paragraphs.filter((p) => !p.isCode).length >= 8);
+});
+
+test('localTranslator never hangs in loading when Translator API is unavailable, downloadable, or stalled', async () => {
+  // 1. raceWithTimeoutAndAbort 必须在超时阈值内果断拒绝永久挂起的 Promise
+  const neverSettled = new Promise<string>(() => {});
+  await assert.rejects(
+    () => raceWithTimeoutAndAbort(neverSettled, 60, undefined, '预期超时中断'),
+    /预期超时中断/
+  );
+
+  // 2. 内置离线词典短语秒译
+  const zhOut = translateTextsWithBuiltinLexicon(
+    ['Frame Latency & Memory Telemetry', 'Save As'],
+    'en',
+    'zh-Hans'
+  );
+  assert.ok(zhOut[0].includes('延迟') && zhOut[0].includes('遥测'));
+  assert.equal(zhOut[1], '另存为');
+
+  // 3. 模拟 WebView2 中 Translator.availability 返回 'downloadable' 且 create() 永久挂起的真实故障场景
+  const g = globalThis as unknown as { Translator?: unknown };
+  const prevTranslator = g.Translator;
+  try {
+    g.Translator = {
+      availability: async () => 'downloadable',
+      create: () => new Promise(() => {}), // 若被错误调用将永久卡死
+    };
+    const t0 = Date.now();
+    const res = await translateTextsLocally(['Warm Overlay Latency'], 'zh-CN');
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 500, `translateTextsLocally must not hang, took ${elapsed}ms`);
+    assert.equal(res.usedFallbackLexicon, true);
+    assert.equal(res.translations[0], '预热覆盖层延迟');
+  } finally {
+    if (prevTranslator === undefined) {
+      delete g.Translator;
+    } else {
+      g.Translator = prevTranslator;
+    }
+  }
+});
+
+test('scroll capture passthrough and 2-deck grouped toolbar contracts hold', () => {
+  const root = process.cwd();
+  const libRs = fs.readFileSync(path.join(root, 'src-tauri/src/lib.rs'), 'utf8');
+  const bridgeTs = fs.readFileSync(path.join(root, 'src/utils/captureBridge.ts'), 'utf8');
+  const scrollTsx = fs.readFileSync(path.join(root, 'src/components/ScrollCaptureOverlay.tsx'), 'utf8');
+  const overlayTsx = fs.readFileSync(path.join(root, 'src/components/CaptureOverlay.tsx'), 'utf8');
+
+  assert.ok(libRs.includes('fn set_overlay_scroll_capture_mode'));
+  assert.ok(bridgeTs.includes('setOverlayScrollCaptureMode'));
+  assert.ok(scrollTsx.includes('setOverlayScrollCaptureMode'));
+  assert.ok(scrollTsx.includes('scroll-capture-live-viewport'));
+  assert.ok(overlayTsx.includes('image/png'));
+  assert.ok(overlayTsx.includes('annotation-deck') && overlayTsx.includes('workflow-deck'));
+});

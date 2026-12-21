@@ -815,6 +815,21 @@ export const captureBridge = {
     }
   },
 
+  async setOverlayScrollCaptureMode(params: {
+    active: boolean;
+    panelRect?: CaptureRect;
+    captureRect?: CaptureRect;
+  }): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('set_overlay_scroll_capture_mode', {
+        active: params.active,
+        panelRect: params.panelRect ?? null,
+        captureRect: params.captureRect ?? null,
+      });
+    }
+  },
+
   async setOverlayResultToastMode(params: {
     active: boolean;
     width?: number;

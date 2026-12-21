@@ -732,8 +732,10 @@ export default function App() {
   const closeCaptureOverlayCleanly = useCallback(async () => {
     cancelPendingOverlayPresent();
     if (isOverlayWindow) {
+      void captureBridge.setOverlayScrollCaptureMode({ active: false });
       await captureBridge.hideCaptureOverlay();
     }
+    setScrollCaptureRect(null);
     setCaptureOverlayState({ open: false, intent: 'capture' });
   }, [isOverlayWindow, cancelPendingOverlayPresent]);
 
@@ -754,8 +756,10 @@ export default function App() {
 
       cancelPendingOverlayPresent();
       if (isOverlayWindow) {
+        void captureBridge.setOverlayScrollCaptureMode({ active: false });
         await captureBridge.hideCaptureOverlay();
       }
+      setScrollCaptureRect(null);
       setCaptureOverlayState({ open: false, intent: 'capture' });
 
       const { pinId } = await captureBridge.pinImage({
@@ -1659,7 +1663,7 @@ export default function App() {
           ref={desktopCanvasRef}
           data-testid="simulated-desktop-canvas"
           className={`fixed inset-0 z-0 h-screen w-screen ${
-            isOverlayWindow && (recordingState || recordingResult)
+            isOverlayWindow && (recordingState || recordingResult || scrollCaptureRect)
               ? 'opacity-0 pointer-events-none'
               : ''
           }`}
@@ -1862,6 +1866,7 @@ export default function App() {
           capturableWindows={capturableWindows}
           settings={settings}
           initialIntent={captureOverlayState.intent}
+          isCustomScreenFrame={Boolean(customScreenFrame)}
           onCancel={() => {
             void closeCaptureOverlayCleanly();
           }}
@@ -1883,8 +1888,9 @@ export default function App() {
         <ScrollCaptureOverlay
           rect={scrollCaptureRect}
           sourceCanvas={desktopCanvasRef.current}
+          isDesktopOverlay={isOverlayWindow}
+          displayMeta={overlayDisplayMetaRef.current}
           onCopyAndClose={(dataUrl, size) => {
-            setScrollCaptureRect(null);
             void handleCopyAndClose(dataUrl, {
               x: scrollCaptureRect.x,
               y: scrollCaptureRect.y,
@@ -1893,7 +1899,6 @@ export default function App() {
             });
           }}
           onSaveImage={(dataUrl, size) => {
-            setScrollCaptureRect(null);
             void handleSaveCaptureImage(dataUrl, {
               x: scrollCaptureRect.x,
               y: scrollCaptureRect.y,
@@ -1902,7 +1907,6 @@ export default function App() {
             });
           }}
           onPinImage={(dataUrl, size) => {
-            setScrollCaptureRect(null);
             void createPinFromDataUrl(
               dataUrl,
               {
@@ -1915,7 +1919,6 @@ export default function App() {
             );
           }}
           onCancel={() => {
-            setScrollCaptureRect(null);
             void closeCaptureOverlayCleanly();
           }}
           onNotify={showToast}

@@ -72,6 +72,7 @@ interface CaptureOverlayProps {
   capturableWindows: WindowRectInfo[];
   settings: AppSettings;
   initialIntent?: 'capture' | 'record';
+  isCustomScreenFrame?: boolean;
   onCancel: () => void;
   onCopyAndClose: (dataUrl: string, rect: CaptureRect) => void;
   onSaveImage: (dataUrl: string, rect: CaptureRect) => void;
@@ -119,6 +120,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   capturableWindows,
   settings,
   initialIntent = 'capture',
+  isCustomScreenFrame = false,
   onCancel,
   onCopyAndClose,
   onSaveImage,
@@ -166,6 +168,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   const [translationBlocks, setTranslationBlocks] = useState<TranslationBlock[] | null>(null);
   const [showTranslation, setShowTranslation] = useState<boolean>(true);
   const [targetLang, setTargetLang] = useState<'auto' | 'zh-CN' | 'en' | 'ja'>('auto');
+  const [translationEngineNote, setTranslationEngineNote] = useState<string | null>(null);
   const [visionError, setVisionError] = useState<string | null>(null);
 
   const annotationCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -436,26 +439,70 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     setSelectedAnnotationId(null);
   }, [selectedAnnotationId, annotations]);
 
-  // 导出原图裁剪（供 OCR / 翻译接口使用，不含临时提示层）
-  const exportCleanSelectionDataUrl = useCallback(() => {
-    if (!selection || !sourceCanvas) return '';
-    return composeAnnotatedSelection(sourceCanvas, selection, [], 'jpg', 0.88, {
-      pixelSnapshot,
-      translationBlocks: null,
-    });
-  }, [selection, sourceCanvas, pixelSnapshot]);
+  // 以设备原始像素分辨率无损裁剪选区（杜绝 JPG 0.88 色度抽样劣化小字号 OCR 识别率）
+  const exportCleanSelectionPayload = useCallback((): {
+    dataUrl: string;
+    canvas: HTMLCanvasElement;
+  } | null => {
+    if (!selection || !sourceCanvas) return null;
+    const scaleX = sourceCanvas.width / Math.max(1, viewport.width);
+    const scaleY = sourceCanvas.height / Math.max(1, viewport.height);
+    const sx = Math.max(0, Math.round(selection.x * scaleX));
+    const sy = Math.max(0, Math.round(selection.y * scaleY));
+    const sw = Math.max(
+      1,
+      Math.min(sourceCanvas.width - sx, Math.round(selection.width * scaleX))
+    );
+    const sh = Math.max(
+      1,
+      Math.min(sourceCanvas.height - sy, Math.round(selection.height * scaleY))
+    );
+
+    const offscreen = document.createElement('canvas');
+    offscreen.width = sw;
+    offscreen.height = sh;
+    const ctx = offscreen.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+    return {
+      dataUrl: offscreen.toDataURL('image/png'),
+      canvas: offscreen,
+    };
+  }, [selection, sourceCanvas, viewport.width, viewport.height]);
 
   const handleRunOcr = useCallback(async () => {
-    if (!selection || ocrLoading) return;
-    const imgUrl = exportCleanSelectionDataUrl();
-    if (!imgUrl) return;
+    if (!selection) return;
+    if (ocrLoading) {
+      visionAbortRef.current?.abort();
+      visionAbortRef.current = null;
+      setOcrLoading(false);
+      onNotify('已中止当前 OCR 识别');
+      return;
+    }
+
+    const payload = exportCleanSelectionPayload();
+    if (!payload) return;
+
     visionAbortRef.current?.abort();
+    setTranslateLoading(false);
     const ac = new AbortController();
     visionAbortRef.current = ac;
     setVisionError(null);
     setOcrLoading(true);
     try {
-      const res = await requestImageOcr(imgUrl, 'markdown', ac.signal);
+      const res = await requestImageOcr(
+        payload.dataUrl,
+        'markdown',
+        ac.signal,
+        payload.canvas,
+        {
+          selectionRect: selection,
+          viewportWidth: viewport.width,
+          viewportHeight: viewport.height,
+          isCustomScreenFrame,
+        }
+      );
       setOcrResult(res);
       setOcrMode('markdown');
       const textToCopy = res.markdown || res.plainText;
@@ -471,26 +518,61 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       setVisionError(msg);
       onNotify(msg);
     } finally {
+      if (visionAbortRef.current === ac) {
+        visionAbortRef.current = null;
+      }
       setOcrLoading(false);
     }
-  }, [selection, ocrLoading, exportCleanSelectionDataUrl, onNotify]);
+  }, [
+    selection,
+    ocrLoading,
+    exportCleanSelectionPayload,
+    viewport.width,
+    viewport.height,
+    isCustomScreenFrame,
+    onNotify,
+  ]);
 
   const handleRunTranslate = useCallback(
     async (langOverride?: 'auto' | 'zh-CN' | 'en' | 'ja') => {
-      if (!selection || translateLoading) return;
-      const imgUrl = exportCleanSelectionDataUrl();
-      if (!imgUrl) return;
+      if (!selection) return;
+      if (translateLoading && !langOverride) {
+        visionAbortRef.current?.abort();
+        visionAbortRef.current = null;
+        setTranslateLoading(false);
+        onNotify('已中止当前截图翻译');
+        return;
+      }
+
+      const payload = exportCleanSelectionPayload();
+      if (!payload) return;
       const lang = langOverride ?? targetLang;
       if (langOverride) setTargetLang(langOverride);
+
       visionAbortRef.current?.abort();
+      setOcrLoading(false);
       const ac = new AbortController();
       visionAbortRef.current = ac;
       setVisionError(null);
       setTranslateLoading(true);
       try {
-        const res = await requestImageTranslate(imgUrl, lang, ac.signal);
+        const res = await requestImageTranslate(
+          payload.dataUrl,
+          lang,
+          ac.signal,
+          payload.canvas,
+          {
+            selectionRect: selection,
+            viewportWidth: viewport.width,
+            viewportHeight: viewport.height,
+            isCustomScreenFrame,
+          }
+        );
         setTranslationBlocks(res.blocks);
         setShowTranslation(true);
+        setTranslationEngineNote(
+          res.usedFallbackLexicon ? '离线词典速译' : '神经翻译引擎'
+        );
         if (res.blocks.length > 0) {
           onNotify(
             `已原位翻译 ${res.blocks.length} 处文本（${(res.elapsedMs / 1000).toFixed(1)}s），可直接复制/贴图/保存`
@@ -504,10 +586,22 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         setVisionError(msg);
         onNotify(msg);
       } finally {
+        if (visionAbortRef.current === ac) {
+          visionAbortRef.current = null;
+        }
         setTranslateLoading(false);
       }
     },
-    [selection, translateLoading, targetLang, exportCleanSelectionDataUrl, onNotify]
+    [
+      selection,
+      translateLoading,
+      targetLang,
+      exportCleanSelectionPayload,
+      viewport.width,
+      viewport.height,
+      isCustomScreenFrame,
+      onNotify,
+    ]
   );
 
   useEffect(() => {
@@ -991,21 +1085,20 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     return getTextAnnotationBounds(selectedTextItem, ctx);
   }, [selectedTextItem, textDraft?.editingId]);
 
-  const toolbarHasStyleStrip =
-    activeTool !== 'select' ||
-    selectedTextItem !== null ||
-    translationBlocks !== null ||
-    ocrResult !== null ||
-    visionError !== null;
+  const showAnnotationStyleStrip = activeTool !== 'select' || selectedTextItem !== null;
   const toolbarPos = useMemo(() => {
     if (!selection) return null;
-    const estH = ocrResult ? 186 : toolbarHasStyleStrip ? 84 : 44;
+    let estH = 84;
+    if (showAnnotationStyleStrip) estH += 44;
+    if (translationBlocks) estH += 36;
+    if (ocrResult) estH += 178;
+    if (visionError && !ocrResult) estH += 40;
     return computeFloatingToolbarPosition(
       selection,
-      { width: 880, height: estH },
+      { width: 512, height: estH },
       viewport
     );
-  }, [selection, toolbarHasStyleStrip, ocrResult, viewport]);
+  }, [selection, showAnnotationStyleStrip, translationBlocks, ocrResult, visionError, viewport]);
 
   const showMagnifier = magnifierVisible;
 
@@ -1248,7 +1341,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         </div>
       )}
 
-      {/* 选区确认后的智能边缘避让浮动工具栏 */}
+      {/* 选区确认后的双层分区浮动工具坞（上层矢量标注坞 + 下层智能识别/采集/完成动作坞，告别单排 20 按钮视觉拥挤） */}
       {selection && interaction.kind === 'idle' && toolbarPos && (
         <div
           role="toolbar"
@@ -1258,181 +1351,242 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           style={{ left: toolbarPos.left, top: toolbarPos.top }}
           className="fixed z-50 flex flex-col items-end gap-1.5"
         >
-          <div className="flex flex-wrap items-center gap-0.5 rounded-lg border border-slate-300/90 bg-white/95 p-1 text-slate-700 shadow-xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/95 dark:text-slate-200">
-            {/* 标注工具组 */}
-            {toolButtons.map((btn) => {
-              const active = activeTool === btn.id;
-              return (
-                <button
-                  key={btn.id}
-                  type="button"
-                  aria-label={btn.label}
-                  title={btn.label}
-                  onClick={() => setActiveTool((prev) => (prev === btn.id ? 'select' : btn.id))}
-                  className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
-                    active
-                      ? 'bg-sky-500 text-white'
-                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
-                  }`}
+          <div className="flex min-w-[492px] max-w-[95vw] flex-col rounded-xl border border-slate-200/95 bg-white/96 p-1.5 text-slate-700 shadow-xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/96 dark:text-slate-200">
+            {(() => {
+              const annotationDeck = (
+                <div
+                  key="annotation-deck"
+                  className="flex items-center justify-between gap-2"
                 >
-                  {btn.icon}
-                </button>
+                  {/* 左侧：凹陷式矢量标注工具槽（8 项图形/文字批注统一归组） */}
+                  <div
+                    role="group"
+                    aria-label="图形与文字标注工具"
+                    className="flex items-center gap-0.5 rounded-lg bg-slate-100/90 p-0.5 dark:bg-slate-800/85"
+                  >
+                    {toolButtons.map((btn) => {
+                      const active = activeTool === btn.id;
+                      return (
+                        <button
+                          key={btn.id}
+                          type="button"
+                          aria-label={btn.label}
+                          title={btn.label}
+                          onClick={() =>
+                            setActiveTool((prev) => (prev === btn.id ? 'select' : btn.id))
+                          }
+                          className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-md transition-colors ${
+                            active
+                              ? 'bg-sky-500 text-white shadow-xs'
+                              : 'text-slate-600 hover:bg-white hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-700/80 dark:hover:text-white'
+                          }`}
+                        >
+                          {btn.icon}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* 右侧：撤销 / 重做 / 快速另存文件 */}
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      aria-label="撤销标注 (Ctrl+Z)"
+                      title="撤销 (Ctrl+Z)"
+                      disabled={historyStack.length === 0}
+                      onClick={handleUndo}
+                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-slate-600 transition-colors hover:bg-slate-100 disabled:cursor-default disabled:opacity-35 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      <Undo2 className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="重做标注 (Ctrl+Y)"
+                      title="重做 (Ctrl+Y)"
+                      disabled={redoStack.length === 0}
+                      onClick={handleRedo}
+                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-slate-600 transition-colors hover:bg-slate-100 disabled:cursor-default disabled:opacity-35 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      <Redo2 className="h-3.5 w-3.5" />
+                    </button>
+                    <div className="mx-1 h-3.5 w-px bg-slate-200 dark:bg-slate-700" />
+                    <button
+                      type="button"
+                      aria-label="保存截图 (Ctrl+S)"
+                      title="另存为文件 (Ctrl+S)"
+                      onClick={triggerSave}
+                      className="flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap shrink-0 text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>保存</span>
+                    </button>
+                  </div>
+                </div>
               );
-            })}
 
-            <div className="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-700" />
+              const workflowDeck = (
+                <div
+                  key="workflow-deck"
+                  className="flex items-center justify-between gap-1.5"
+                >
+                  {/* 分区 1：智能图文（OCR / 原位翻译，运行中再次点击可立即取消） */}
+                  <div
+                    role="group"
+                    aria-label="离线文字识别与翻译"
+                    className="flex items-center gap-0.5 rounded-lg bg-slate-100/75 p-0.5 dark:bg-slate-800/70"
+                  >
+                    <button
+                      type="button"
+                      aria-label="OCR 识别文字并复制文档格式"
+                      title={
+                        ocrLoading
+                          ? '正在离线识别，点击可立即中止'
+                          : '本地超分离线 OCR（免密钥，保留表格/代码排版并复制）'
+                      }
+                      onClick={() => void handleRunOcr()}
+                      className={`flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                        ocrLoading || ocrResult
+                          ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                          : 'text-slate-700 hover:bg-white hover:text-slate-950 dark:text-slate-200 dark:hover:bg-slate-700/80'
+                      }`}
+                    >
+                      {ocrLoading ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-500" />
+                      ) : (
+                        <ScanText className="h-3.5 w-3.5 text-sky-500" />
+                      )}
+                      <span>{ocrLoading ? '识别中' : 'OCR'}</span>
+                    </button>
 
-            {/* 撤销 / 重做 */}
-            <button
-              type="button"
-              aria-label="撤销标注 (Ctrl+Z)"
-              title="撤销 (Ctrl+Z)"
-              disabled={historyStack.length === 0}
-              onClick={handleUndo}
-              className="flex h-7 w-7 items-center justify-center rounded-md text-slate-600 transition-colors hover:bg-slate-100 disabled:opacity-35 dark:text-slate-300 dark:hover:bg-slate-800"
-            >
-              <Undo2 className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              aria-label="重做标注 (Ctrl+Y)"
-              title="重做 (Ctrl+Y)"
-              disabled={redoStack.length === 0}
-              onClick={handleRedo}
-              className="flex h-7 w-7 items-center justify-center rounded-md text-slate-600 transition-colors hover:bg-slate-100 disabled:opacity-35 dark:text-slate-300 dark:hover:bg-slate-800"
-            >
-              <Redo2 className="h-3.5 w-3.5" />
-            </button>
+                    <button
+                      type="button"
+                      aria-label="原位翻译截图"
+                      title={
+                        translateLoading
+                          ? '正在本地翻译，点击可立即中止'
+                          : '本地离线原位翻译（免密钥，直接覆盖在当前截图上）'
+                      }
+                      onClick={() => void handleRunTranslate()}
+                      className={`flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                        translateLoading || (translationBlocks && showTranslation)
+                          ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                          : 'text-slate-700 hover:bg-white hover:text-slate-950 dark:text-slate-200 dark:hover:bg-slate-700/80'
+                      }`}
+                    >
+                      {translateLoading ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                      ) : (
+                        <Languages className="h-3.5 w-3.5 text-indigo-500" />
+                      )}
+                      <span>{translateLoading ? '翻译中' : '翻译'}</span>
+                    </button>
+                  </div>
 
-            <div className="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-700" />
+                  {/* 分区 2：扩展采集（长截图 / 录视频 / GIF） */}
+                  <div
+                    role="group"
+                    aria-label="长截图与区域录制"
+                    className="flex items-center gap-0.5 rounded-lg bg-slate-100/75 p-0.5 dark:bg-slate-800/70"
+                  >
+                    <button
+                      type="button"
+                      aria-label="开启滚动长截图"
+                      title="以当前选区开启滚动长截图，右侧实时预览拼接结果"
+                      onClick={() => onStartScrollCapture(selection)}
+                      className="flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap shrink-0 text-slate-700 transition-colors hover:bg-white hover:text-slate-950 dark:text-slate-200 dark:hover:bg-slate-700/80"
+                    >
+                      <ScrollText className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400" />
+                      <span>长截图</span>
+                    </button>
 
-            {/* 核心动作按钮：OCR、翻译、长截图、贴图、录视频、录 GIF */}
-            <button
-              type="button"
-              aria-label="OCR 识别文字并复制文档格式"
-              title="本地离线 OCR（免密钥，保留表格/代码块/排版并自动复制）"
-              disabled={ocrLoading}
-              onClick={() => void handleRunOcr()}
-              className="flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap shrink-0 text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-60 dark:text-slate-200 dark:hover:bg-slate-800"
-            >
-              {ocrLoading ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-500" />
+                    <button
+                      type="button"
+                      aria-label="选框录视频 MP4"
+                      title="选框录视频 (MP4)"
+                      onClick={() => onStartRegionRecording('mp4', selection)}
+                      className={`flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                        initialIntent === 'record'
+                          ? 'bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300'
+                          : 'text-slate-700 hover:bg-white hover:text-slate-950 dark:text-slate-200 dark:hover:bg-slate-700/80'
+                      }`}
+                    >
+                      <Video className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span>录视频</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label="选框录 GIF"
+                      title="选框录动图 (GIF)"
+                      onClick={() => onStartRegionRecording('gif', selection)}
+                      className={`flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                        initialIntent === 'record'
+                          ? 'bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 dark:text-amber-300'
+                          : 'text-slate-700 hover:bg-white hover:text-slate-950 dark:text-slate-200 dark:hover:bg-slate-700/80'
+                      }`}
+                    >
+                      <Film className="h-3.5 w-3.5 text-amber-500" />
+                      <span>GIF</span>
+                    </button>
+                  </div>
+
+                  {/* 分区 3：输出与确认（贴图 / 取消 / 主操作完成） */}
+                  <div className="ml-auto flex items-center gap-1 pl-0.5">
+                    <button
+                      type="button"
+                      aria-label="贴图到屏幕 (Pin)"
+                      title="贴图到屏幕 (Pin)"
+                      onClick={triggerPin}
+                      className="flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap shrink-0 text-slate-700 transition-colors hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <Pin className="h-3.5 w-3.5 text-sky-500" />
+                      <span>贴图</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label="取消选区 (Esc)"
+                      title="取消 (Esc)"
+                      onClick={onCancel}
+                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-rose-500/10 hover:text-rose-500 dark:text-slate-400 dark:hover:text-rose-400"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label="复制截图并关闭 (Enter)"
+                      title="复制并完成 (Enter / 双击选区)"
+                      onClick={triggerCopyClose}
+                      className="flex h-7 cursor-pointer items-center gap-1 rounded-md bg-sky-600 px-2.5 text-xs font-semibold whitespace-nowrap shrink-0 text-white shadow-xs transition-colors hover:bg-sky-500"
+                    >
+                      <Copy className="h-3 w-3" />
+                      <span>完成</span>
+                      <Check className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+              );
+
+              return initialIntent === 'record' ? (
+                <>
+                  {workflowDeck}
+                  <div className="my-1 h-px bg-slate-200/80 dark:bg-slate-800" />
+                  {annotationDeck}
+                </>
               ) : (
-                <ScanText className="h-3.5 w-3.5 text-sky-500" />
-              )}
-              <span>OCR</span>
-            </button>
-
-            <button
-              type="button"
-              aria-label="原位翻译截图"
-              title="本地离线原位翻译（免密钥，直接覆盖渲染在当前截图上）"
-              disabled={translateLoading}
-              onClick={() => void handleRunTranslate()}
-              className={`flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors disabled:opacity-60 ${
-                translationBlocks && showTranslation
-                  ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
-                  : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
-              }`}
-            >
-              {translateLoading ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
-              ) : (
-                <Languages className="h-3.5 w-3.5 text-indigo-500" />
-              )}
-              <span>翻译</span>
-            </button>
-
-            <button
-              type="button"
-              aria-label="开启滚动长截图"
-              title="以当前选区开启滚动长截图，右侧实时预览拼接结果"
-              onClick={() => onStartScrollCapture(selection)}
-              className="flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap shrink-0 text-slate-700 transition-colors hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-            >
-              <ScrollText className="h-3.5 w-3.5 text-cyan-500" />
-              <span>长截图</span>
-            </button>
-
-            <button
-              type="button"
-              aria-label="贴图到屏幕 (Pin)"
-              title="贴图到屏幕 (Pin)"
-              onClick={triggerPin}
-              className="flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap shrink-0 text-slate-700 transition-colors hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-            >
-              <Pin className="h-3.5 w-3.5 text-sky-500" />
-              <span>贴图</span>
-            </button>
-
-            <button
-              type="button"
-              aria-label="选框录视频 MP4"
-              title="选框录视频 (MP4)"
-              onClick={() => onStartRegionRecording('mp4', selection)}
-              className={`flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                initialIntent === 'record'
-                  ? 'bg-sky-500/15 text-sky-600 hover:bg-sky-500/25 dark:text-sky-300'
-                  : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
-              }`}
-            >
-              <Video className="h-3.5 w-3.5 text-emerald-500" />
-              <span>录视频</span>
-            </button>
-
-            <button
-              type="button"
-              aria-label="选框录 GIF"
-              title="选框录动图 (GIF)"
-              onClick={() => onStartRegionRecording('gif', selection)}
-              className={`flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                initialIntent === 'record'
-                  ? 'bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 dark:text-amber-300'
-                  : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
-              }`}
-            >
-              <Film className="h-3.5 w-3.5 text-amber-500" />
-              <span>GIF</span>
-            </button>
-
-            <div className="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-700" />
-
-            <button
-              type="button"
-              aria-label="保存截图 (Ctrl+S)"
-              title="另存为文件 (Ctrl+S)"
-              onClick={triggerSave}
-              className="flex h-7 w-7 items-center justify-center rounded-md text-slate-600 transition-colors hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-            >
-              <Download className="h-3.5 w-3.5" />
-            </button>
-
-            <button
-              type="button"
-              aria-label="取消选区 (Esc)"
-              title="取消 (Esc)"
-              onClick={onCancel}
-              className="flex h-7 w-7 items-center justify-center rounded-md text-rose-500 transition-colors hover:bg-rose-500/10"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-
-            <button
-              type="button"
-              aria-label="复制截图并关闭 (Enter)"
-              title="复制并完成 (Enter / 双击)"
-              onClick={triggerCopyClose}
-              className="ml-0.5 flex h-7 items-center gap-1 rounded-md bg-sky-600 px-2.5 text-xs font-medium whitespace-nowrap shrink-0 text-white transition-colors hover:bg-sky-500"
-            >
-              <Copy className="h-3 w-3" />
-              <span>完成</span>
-              <Check className="h-3 w-3" />
-            </button>
+                <>
+                  {annotationDeck}
+                  <div className="my-1 h-px bg-slate-200/80 dark:bg-slate-800" />
+                  {workflowDeck}
+                </>
+              );
+            })()}
           </div>
 
-          {/* 颜色与粗细二级属性胶囊（激活标注工具或选中已有文字批注时展开，支持直接改色、改字号、重编辑与删除） */}
-          {toolbarHasStyleStrip && (
-            <div className="flex items-center gap-2 rounded-lg border border-slate-300/90 bg-white/95 px-2.5 py-1.5 shadow-lg backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/95">
+          {/* 颜色与粗细二级属性条（仅在激活标注工具或选中已有文字批注时展开，不在 OCR/翻译时无故弹出干扰视线） */}
+          {showAnnotationStyleStrip && (
+            <div className="flex items-center gap-2 rounded-lg border border-slate-200/95 bg-white/95 px-2.5 py-1.5 shadow-lg backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/95">
               <div className="flex items-center gap-1.5" role="group" aria-label="画笔粗细与字号">
                 {STROKE_WIDTH_OPTIONS.map((w) => (
                   <button
@@ -1451,7 +1605,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
                         );
                       }
                     }}
-                    className={`flex h-6 w-6 items-center justify-center rounded transition-colors ${
+                    className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded transition-colors ${
                       strokeWidth === w
                         ? 'bg-sky-500/20 ring-1 ring-sky-500'
                         : 'hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -1485,7 +1639,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
                         );
                       }
                     }}
-                    className={`h-4 w-4 rounded-full border border-slate-400/50 transition-transform ${
+                    className={`h-4 w-4 cursor-pointer rounded-full border border-slate-400/50 transition-transform ${
                       strokeColor === c ? 'scale-115 ring-2 ring-sky-500 ring-offset-1 dark:ring-offset-slate-900' : ''
                     }`}
                     style={{ backgroundColor: c }}
@@ -1500,7 +1654,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
                     type="button"
                     aria-label="编辑选中文字"
                     onClick={() => openTextEditorForItem(selectedTextItem)}
-                    className="rounded px-2 py-0.5 text-[11px] font-medium text-sky-600 hover:bg-sky-500/10 dark:text-sky-400"
+                    className="cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium text-sky-600 hover:bg-sky-500/10 dark:text-sky-400"
                   >
                     编辑文字
                   </button>
@@ -1508,7 +1662,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
                     type="button"
                     aria-label="删除选中文字"
                     onClick={deleteSelectedAnnotation}
-                    className="rounded px-1.5 py-0.5 text-[11px] font-medium text-rose-500 hover:bg-rose-500/10"
+                    className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] font-medium text-rose-500 hover:bg-rose-500/10"
                   >
                     删除
                   </button>
@@ -1526,6 +1680,16 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
               <span className="font-medium text-indigo-600 dark:text-indigo-300">
                 已原位翻译 {translationBlocks.length} 处
               </span>
+              {translationEngineNote && (
+                <>
+                  <span aria-hidden="true" className="text-slate-400">
+                    ·
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {translationEngineNote}
+                  </span>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => setShowTranslation((prev) => !prev)}
@@ -1550,7 +1714,10 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
               <button
                 type="button"
                 aria-label="清除译文层"
-                onClick={() => setTranslationBlocks(null)}
+                onClick={() => {
+                  setTranslationBlocks(null);
+                  setTranslationEngineNote(null);
+                }}
                 className="cursor-pointer rounded px-1.5 py-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
               >
                 清除

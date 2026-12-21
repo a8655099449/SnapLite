@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
   Download,
+  Mouse,
   Pause,
   Pin,
   Play,
@@ -10,12 +11,21 @@ import {
   X,
 } from 'lucide-react';
 import type { CaptureRect } from '../types/snaplite';
-import { isTauriDesktopRuntime } from '../utils/captureBridge';
+import { captureBridge, isTauriDesktopRuntime } from '../utils/captureBridge';
+import { logicalToPhysicalRect } from '../utils/geometry';
 import { ScrollStitcher } from '../utils/scrollStitcher';
+
+interface DisplayCoordinateMeta {
+  originX: number;
+  originY: number;
+  scaleFactor: number;
+}
 
 interface ScrollCaptureOverlayProps {
   rect: CaptureRect;
   sourceCanvas: HTMLCanvasElement | null;
+  isDesktopOverlay?: boolean;
+  displayMeta?: DisplayCoordinateMeta;
   onCopyAndClose: (dataUrl: string, size: { width: number; height: number }) => void;
   onSaveImage: (dataUrl: string, size: { width: number; height: number }) => void;
   onPinImage: (dataUrl: string, size: { width: number; height: number }) => void;
@@ -23,112 +33,123 @@ interface ScrollCaptureOverlayProps {
   onNotify: (msg: string) => void;
 }
 
-const PREVIEW_PANEL_WIDTH = 280;
+export const PREVIEW_PANEL_WIDTH = 280;
+const DESKTOP_PANEL_HEIGHT = 436;
+
+const SIMULATED_SCROLL_PARAGRAPHS: Array<{
+  kind: 'h' | 'p' | 'code' | 'card';
+  text: string;
+}> = [
+  { kind: 'h', text: '01. SnapLite 极速长截图拼接引擎' },
+  { kind: 'p', text: '行灰度特征指纹采样，自动屏蔽右侧滚动条干扰' },
+  { kind: 'p', text: '稀疏粗筛 + 亚毫秒级精算，实时锁定垂直滚动像素位移' },
+  { kind: 'code', text: 'const shift = findVerticalScrollShift(prev, next);' },
+  { kind: 'p', text: '自动过滤未滚动的静止重复帧，杜绝接缝重影与断层' },
+  { kind: 'card', text: '基准耗时：单帧对齐 < 2.4 ms · 内存峰值可控' },
+  { kind: 'h', text: '02. 超分增强离线 OCR 与文档排版还原' },
+  { kind: 'p', text: '小字号截图自动 2x/3x 高清插值放大并补充 24px 静默留白' },
+  { kind: 'p', text: '暗色 IDE 与终端截图自动反相锐化为白底高对比黑字' },
+  { kind: 'code', text: 'const plan = computeOcrPreprocessPlan(w, h);' },
+  { kind: 'p', text: '基于词级间距智能拆分多列表格，还原 Markdown 标题与代码' },
+  { kind: 'card', text: '中英混排增强：优先启用双语识别引擎，告别中文乱码' },
+  { kind: 'h', text: '03. 零卡死本地原位截图翻译' },
+  { kind: 'p', text: '全链路超时与取消竞态保护，拒绝无限转圈等待' },
+  { kind: 'code', text: 'const res = await translateTextsLocally(lines, lang, sig);' },
+  { kind: 'p', text: '自动采样原图局部背景色与高对比度字色，原位无损覆盖' },
+  { kind: 'card', text: '内置毫秒级双语技术词典兜底，未装模型包也可即点即译' },
+  { kind: 'h', text: '04. 桌面穿透采集与物理 DPI 精准映射' },
+  { kind: 'p', text: '长截图启动即自动收缩覆盖层至预览面板，裸露底层真实窗口' },
+  { kind: 'p', text: '同时支持自动滚轮注入与用户手动滚轮滚动实时拼接' },
+  { kind: 'code', text: 'setOverlayScrollCaptureMode({ active: true, panelRect });' },
+  { kind: 'p', text: '高分屏 (125% / 150% / 200%) 逻辑选区自动还原物理像素' },
+  { kind: 'card', text: '滚轮投递后自动归位鼠标，随时可点击暂停或复制完成' },
+  { kind: 'h', text: '05. 原生分层贴图与流式区域录屏' },
+  { kind: 'p', text: 'Win32 Layered 位图置顶窗，单张贴图仅占纯位图内存' },
+  { kind: 'p', text: '八方向等比缩放、透明度滚轮调节与一键鼠标穿透锁定' },
+  { kind: 'code', text: 'UpdateLayeredWindow(hwnd, screenDc, &pt, &sz, memDc...);' },
+  { kind: 'card', text: '已滚动至演示长文档底部 — 点击「复制完成」即可导出长图' },
+];
+
+const SIM_ROW_HEIGHT = 38;
+const SIM_TOTAL_DOC_HEIGHT = SIMULATED_SCROLL_PARAGRAPHS.length * SIM_ROW_HEIGHT + 36;
 
 /**
- * 在 Web 沙箱预览模式下渲染可滚动的技术文档切片，供用户真实体验右侧长图增量拼接流程
+ * 在 Web 预览沙箱中渲染连续可滚动文档帧（所有帧处于同一连续坐标系，保证自动滚动与手动滚轮 100% 真实重叠对齐）
  */
 function renderSimulatedScrollViewport(
   target: HTMLCanvasElement,
-  sourceCanvas: HTMLCanvasElement | null,
-  rect: CaptureRect,
   scrollOffsetPx: number,
   dpr: number
 ): void {
-  const ctx = target.getContext('2d');
+  const ctx = target.getContext('2d', { willReadFrequently: true });
   if (!ctx) return;
   const w = target.width;
   const h = target.height;
-
-  // 第一帧优先拷贝用户实际框选的原画面内容
-  if (scrollOffsetPx === 0 && sourceCanvas) {
-    ctx.drawImage(
-      sourceCanvas,
-      Math.round(rect.x * dpr),
-      Math.round(rect.y * dpr),
-      Math.round(rect.width * dpr),
-      Math.round(rect.height * dpr),
-      0,
-      0,
-      w,
-      h
-    );
-    return;
-  }
-
-  // 生成一段高度 3x 以上的连续技术文档，滚动时每帧与上一帧保持真实重叠区域供 ScrollStitcher 自动对齐
-  const docScale = dpr;
-  const lw = Math.max(240, Math.round(w / docScale));
-  const lh = Math.max(180, Math.round(h / docScale));
+  const lw = Math.max(160, Math.round(w / dpr));
+  const lh = Math.max(100, Math.round(h / dpr));
 
   ctx.save();
-  ctx.scale(docScale, docScale);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.scale(dpr, dpr);
   ctx.fillStyle = '#0f172a';
   ctx.fillRect(0, 0, lw, lh);
 
-  const rowH = 38;
-  const firstRow = Math.floor(scrollOffsetPx / rowH);
-  const visibleRows = Math.ceil(lh / rowH) + 2;
+  const firstRow = Math.max(0, Math.floor((scrollOffsetPx - 14) / SIM_ROW_HEIGHT));
+  const visibleRows = Math.ceil(lh / SIM_ROW_HEIGHT) + 3;
 
-  const sampleParagraphs = [
-    { kind: 'h', text: 'SnapLite 极速长截图拼接引擎' },
-    { kind: 'p', text: '01. 行灰度特征指纹采样（忽略右侧滚动条）' },
-    { kind: 'p', text: '02. 1px 稀疏粗筛 + 全精度精算快速锁定垂直位移' },
-    { kind: 'code', text: 'const shift = findVerticalScrollShift(prev, next);' },
-    { kind: 'p', text: '03. 自动跳过未滚动的静止重复帧，避免接缝重复' },
-    { kind: 'card', text: '性能指标：单帧比对耗时 < 2.4ms · 内存增量可控' },
-    { kind: 'h', text: '高精度保留格式 OCR 与原位翻译' },
-    { kind: 'p', text: '04. 识别标题层级、Markdown 表格与围栏代码块' },
-    { kind: 'code', text: 'POST /api/vision/ocr -> { markdown, plainText }' },
-    { kind: 'p', text: '05. 译文自动采样局部底色并自适应字号覆盖原图' },
-    { kind: 'card', text: '语感优化：拒绝生硬直译，保留函数名与专业术语' },
-    { kind: 'h', text: '内容级智能边界吸附' },
-    { kind: 'p', text: '06. 降采样梯度扫描实时锁定网页卡片与面板矩形' },
-    { kind: 'p', text: '07. Tab 键可在卡片 / 父面板 / 顶层窗口间平滑切换' },
-    { kind: 'code', text: 'const snap = findSnapTargetsAtPoint(x, y, wins, idx);' },
-    { kind: 'p', text: '08. 预缓存像素内存快照消除 GPU getImageData 阻塞' },
-    { kind: 'card', text: '已到达演示长文档底部 — 可点击完成并复制长图' },
-  ];
-
-  // 如果首帧也是从文档偏移绘制，则衔接更完美；否则按连续行渲染
   for (let i = 0; i < visibleRows; i += 1) {
     const idx = firstRow + i;
-    if (idx < 0 || idx >= sampleParagraphs.length) continue;
-    const item = sampleParagraphs[idx];
-    const y = idx * rowH - scrollOffsetPx + 14;
+    if (idx < 0 || idx >= SIMULATED_SCROLL_PARAGRAPHS.length) continue;
+    const item = SIMULATED_SCROLL_PARAGRAPHS[idx];
+    const y = idx * SIM_ROW_HEIGHT - scrollOffsetPx + 14;
+    if (y + SIM_ROW_HEIGHT < -4 || y > lh + 4) continue;
 
     if (item.kind === 'h') {
       ctx.fillStyle = '#38bdf8';
-      ctx.font = '700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-      ctx.fillText(item.text, 18, y + 18);
-      ctx.fillStyle = 'rgba(56,189,248,0.28)';
-      ctx.fillRect(18, y + 26, Math.min(lw - 36, 260), 1);
+      ctx.font = '700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      ctx.fillText(item.text, 16, y + 18);
+      ctx.fillStyle = 'rgba(56,189,248,0.26)';
+      ctx.fillRect(16, y + 26, Math.min(lw - 32, 270), 1);
     } else if (item.kind === 'code') {
       ctx.fillStyle = '#1e293b';
-      ctx.fillRect(16, y + 2, Math.max(100, lw - 32), 28);
+      ctx.fillRect(14, y + 2, Math.max(80, lw - 28), 28);
       ctx.fillStyle = '#34d399';
       ctx.font = '12px "JetBrains Mono", Consolas, monospace';
-      ctx.fillText(item.text, 24, y + 20);
+      ctx.fillText(item.text, 22, y + 20);
     } else if (item.kind === 'card') {
       ctx.fillStyle = 'rgba(14,165,233,0.12)';
-      ctx.fillRect(16, y + 2, Math.max(100, lw - 32), 30);
-      ctx.strokeStyle = 'rgba(56,189,248,0.38)';
-      ctx.strokeRect(16, y + 2, Math.max(100, lw - 32), 30);
+      ctx.fillRect(14, y + 2, Math.max(80, lw - 28), 30);
+      ctx.strokeStyle = 'rgba(56,189,248,0.36)';
+      ctx.strokeRect(14, y + 2, Math.max(80, lw - 28), 30);
       ctx.fillStyle = '#e0f2fe';
       ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-      ctx.fillText(item.text, 26, y + 21);
+      ctx.fillText(item.text, 22, y + 21);
     } else {
       ctx.fillStyle = '#cbd5e1';
       ctx.font = '13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-      ctx.fillText(item.text, 18, y + 20);
+      ctx.fillText(item.text, 16, y + 20);
     }
   }
+
+  // 右侧模拟滚动条（位于 ScrollStitcher 自动忽略的右侧 20px 边缘区内，贴近真实窗口滚动视觉）
+  const maxOffset = Math.max(1, SIM_TOTAL_DOC_HEIGHT - lh);
+  const trackH = Math.max(40, lh - 16);
+  const thumbH = Math.max(24, Math.round((lh / SIM_TOTAL_DOC_HEIGHT) * trackH));
+  const progress = Math.max(0, Math.min(1, scrollOffsetPx / maxOffset));
+  const thumbY = 8 + Math.round(progress * (trackH - thumbH));
+  ctx.fillStyle = 'rgba(148,163,184,0.14)';
+  ctx.fillRect(lw - 8, 8, 4, trackH);
+  ctx.fillStyle = 'rgba(56,189,248,0.55)';
+  ctx.fillRect(lw - 8, thumbY, 4, thumbH);
+
   ctx.restore();
 }
 
 export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
   rect,
   sourceCanvas,
+  isDesktopOverlay = false,
+  displayMeta,
   onCopyAndClose,
   onSaveImage,
   onPinImage,
@@ -136,11 +157,12 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
   onNotify,
 }) => {
   const isDesktop = isTauriDesktopRuntime();
-  const [viewport, setViewport] = useState(() => ({
+  const [viewport] = useState(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
   }));
-  const [isAutoScrolling, setIsAutoScrolling] = useState<boolean>(!isDesktop);
+  // 默认开启自动滚动（桌面端与 Web 端均即开即滚，同时支持随时切手动滚轮）
+  const [isAutoScrolling, setIsAutoScrolling] = useState<boolean>(true);
   const [isPaused, setIsPaused] = useState<boolean>(false);
   const [stats, setStats] = useState<{
     frameCount: number;
@@ -156,17 +178,82 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
 
   const stitcherRef = useRef<ScrollStitcher | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveViewportCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewScrollBoxRef = useRef<HTMLDivElement | null>(null);
   const simScrollRef = useRef<number>(0);
   const simFrameRef = useRef<HTMLCanvasElement | null>(null);
+  const idleDuplicateCountRef = useRef<number>(0);
 
+  // 右侧预览面板避让：默认紧贴选区右侧，若右侧空间不足则自动放到左侧
+  const panelLayout = useMemo(() => {
+    const placeOnRight =
+      rect.x + rect.width + 16 + PREVIEW_PANEL_WIDTH + 12 <= viewport.width;
+    const left = placeOnRight
+      ? rect.x + rect.width + 16
+      : Math.max(12, rect.x - PREVIEW_PANEL_WIDTH - 16);
+    const height = Math.min(DESKTOP_PANEL_HEIGHT, Math.max(280, viewport.height - 36));
+    const top = Math.max(16, Math.min(rect.y, viewport.height - height - 16));
+    return { left, top, width: PREVIEW_PANEL_WIDTH, height };
+  }, [rect.x, rect.y, rect.width, viewport.width, viewport.height]);
+
+  // 桌面端高分屏物理像素矩形（用于原生穿透边框、BitBlt 实时截帧与滚轮坐标投递）
+  const physicalCaptureRect = useMemo(() => {
+    if (!isDesktop || !isDesktopOverlay) return rect;
+    const meta = displayMeta ?? {
+      originX: 0,
+      originY: 0,
+      scaleFactor: window.devicePixelRatio || 1,
+    };
+    return logicalToPhysicalRect(rect, meta.originX, meta.originY, meta.scaleFactor);
+  }, [isDesktop, isDesktopOverlay, rect, displayMeta]);
+
+  const physicalPanelRect = useMemo((): CaptureRect => {
+    const logicalPanel: CaptureRect = {
+      x: panelLayout.left,
+      y: panelLayout.top,
+      width: panelLayout.width,
+      height: panelLayout.height,
+    };
+    if (!isDesktop || !isDesktopOverlay) return logicalPanel;
+    const meta = displayMeta ?? {
+      originX: 0,
+      originY: 0,
+      scaleFactor: window.devicePixelRatio || 1,
+    };
+    return logicalToPhysicalRect(
+      logicalPanel,
+      meta.originX,
+      meta.originY,
+      meta.scaleFactor
+    );
+  }, [isDesktop, isDesktopOverlay, panelLayout, displayMeta]);
+
+  // 桌面覆盖层启动长截图时：立即将全屏置顶覆盖层收缩为右侧 280px 预览面板，彻底解放选区底层真实窗口以响应滚轮与实时抓帧
   useEffect(() => {
-    const onResize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    if (!isDesktop || !isDesktopOverlay) return;
+    void captureBridge.setOverlayScrollCaptureMode({
+      active: true,
+      panelRect: physicalPanelRect,
+      captureRect: physicalCaptureRect,
+    });
+    return () => {
+      void captureBridge.setOverlayScrollCaptureMode({ active: false });
+    };
+  }, [isDesktop, isDesktopOverlay, physicalPanelRect, physicalCaptureRect]);
+
+  const paintLiveViewport = useCallback(() => {
+    const src = simFrameRef.current;
+    const live = liveViewportCanvasRef.current;
+    if (!src || !live) return;
+    if (live.width !== src.width || live.height !== src.height) {
+      live.width = src.width;
+      live.height = src.height;
+    }
+    const ctx = live.getContext('2d');
+    ctx?.drawImage(src, 0, 0);
   }, []);
 
-  // 将已拼接好的长图缩略绘制到右侧实时预览画布（避免每帧 toDataURL 的编码开销！）
+  // 将已拼接好的长图缩略绘制到右侧实时预览画布（避免每帧 toDataURL 的编码开销）
   const paintLivePreview = useCallback(() => {
     const stitcher = stitcherRef.current;
     const preview = previewCanvasRef.current;
@@ -186,42 +273,93 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
     if (!pCtx) return;
     pCtx.drawImage(src, 0, 0, targetW, targetH);
 
-    // 自动滚动预览容器到底部，直观呈现新接上的内容
     const box = previewScrollBoxRef.current;
     if (box) {
       box.scrollTop = box.scrollHeight;
     }
   }, []);
 
+  const applyWebSimScrollOffset = useCallback(
+    (nextOffset: number) => {
+      const stitcher = stitcherRef.current;
+      const fc = simFrameRef.current;
+      if (!stitcher || !fc) return;
+      const dpr = window.devicePixelRatio || 1;
+      const maxSimScroll = Math.max(96, SIM_TOTAL_DOC_HEIGHT - rect.height);
+      const clamped = Math.max(0, Math.min(maxSimScroll, Math.round(nextOffset)));
+      if (clamped <= simScrollRef.current) {
+        if (clamped >= maxSimScroll) {
+          setIsAutoScrolling(false);
+          setStats((prev) => ({ ...prev, reachedEnd: true }));
+        }
+        return;
+      }
+      simScrollRef.current = clamped;
+      renderSimulatedScrollViewport(fc, clamped, dpr);
+      paintLiveViewport();
+      const res = stitcher.appendFrame(fc);
+      const reachedEnd = res.reachedLimit || clamped >= maxSimScroll;
+      if (reachedEnd) {
+        setIsAutoScrolling(false);
+      }
+      setStats({
+        frameCount: res.frameCount,
+        width: rect.width,
+        height: Math.round(res.totalHeight / dpr),
+        reachedEnd,
+      });
+      paintLivePreview();
+    },
+    [rect.width, rect.height, paintLiveViewport, paintLivePreview]
+  );
+
   // 初始化拼接器与首帧
   useEffect(() => {
-    const dpr = window.devicePixelRatio || 1;
-    const stitcher = new ScrollStitcher(14000, 0);
+    const dpr = isDesktop
+      ? displayMeta?.scaleFactor || window.devicePixelRatio || 1
+      : window.devicePixelRatio || 1;
+    const stitcher = new ScrollStitcher(16000, 0);
     stitcherRef.current = stitcher;
+    idleDuplicateCountRef.current = 0;
 
     const frameCanvas = document.createElement('canvas');
-    frameCanvas.width = Math.max(8, Math.round(rect.width * dpr));
-    frameCanvas.height = Math.max(8, Math.round(rect.height * dpr));
+    frameCanvas.width = Math.max(
+      8,
+      isDesktop ? physicalCaptureRect.width : Math.round(rect.width * dpr)
+    );
+    frameCanvas.height = Math.max(
+      8,
+      isDesktop ? physicalCaptureRect.height : Math.round(rect.height * dpr)
+    );
     simFrameRef.current = frameCanvas;
     simScrollRef.current = 0;
 
-    if (sourceCanvas) {
+    if (!isDesktop) {
+      renderSimulatedScrollViewport(frameCanvas, 0, dpr);
+      paintLiveViewport();
+      const res = stitcher.appendFrame(frameCanvas);
+      setStats({
+        frameCount: res.frameCount,
+        width: rect.width,
+        height: Math.round(res.totalHeight / dpr),
+        reachedEnd: res.reachedLimit,
+      });
+      paintLivePreview();
+    } else if (sourceCanvas) {
       const ctx = frameCanvas.getContext('2d', { willReadFrequently: true });
+      const srcScaleX = sourceCanvas.width / Math.max(1, viewport.width);
+      const srcScaleY = sourceCanvas.height / Math.max(1, viewport.height);
       ctx?.drawImage(
         sourceCanvas,
-        Math.round(rect.x * dpr),
-        Math.round(rect.y * dpr),
-        Math.round(rect.width * dpr),
-        Math.round(rect.height * dpr),
+        Math.round(rect.x * srcScaleX),
+        Math.round(rect.y * srcScaleY),
+        Math.round(rect.width * srcScaleX),
+        Math.round(rect.height * srcScaleY),
         0,
         0,
         frameCanvas.width,
         frameCanvas.height
       );
-      if (!isDesktop) {
-        // Web 预览从文档起点绘制首帧，确保后续自动滚动帧 100% 连续无缝
-        renderSimulatedScrollViewport(frameCanvas, null, rect, 0, dpr);
-      }
       const res = stitcher.appendFrame(frameCanvas);
       setStats({
         frameCount: res.frameCount,
@@ -231,13 +369,42 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
       });
       paintLivePreview();
     }
-  }, [rect, sourceCanvas, isDesktop, paintLivePreview]);
+  }, [
+    rect,
+    sourceCanvas,
+    isDesktop,
+    displayMeta?.scaleFactor,
+    physicalCaptureRect.width,
+    physicalCaptureRect.height,
+    viewport.width,
+    viewport.height,
+    paintLiveViewport,
+    paintLivePreview,
+  ]);
 
-  // 定时采集并拼接新帧
+  // Web 预览模式支持用户直接滑动鼠标滚轮手动滚动选区并实时拼接
+  useEffect(() => {
+    if (isDesktop || isPaused) return;
+    const onWheel = (e: WheelEvent) => {
+      if (previewScrollBoxRef.current?.contains(e.target as Node)) {
+        return;
+      }
+      if (e.deltaY <= 0) return;
+      e.preventDefault();
+      const deltaStep = Math.max(28, Math.min(Math.round(rect.height * 0.45), Math.round(e.deltaY * 0.65)));
+      applyWebSimScrollOffset(simScrollRef.current + deltaStep);
+    };
+    window.addEventListener('wheel', onWheel, { passive: false });
+    return () => window.removeEventListener('wheel', onWheel);
+  }, [isDesktop, isPaused, rect.height, applyWebSimScrollOffset]);
+
+  // 定时采集并拼接新帧（桌面端同时支持自动滚轮投递与用户物理滚轮手动滚动实时捕获）
   useEffect(() => {
     if (isPaused) return;
 
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = isDesktop
+      ? displayMeta?.scaleFactor || window.devicePixelRatio || 1
+      : window.devicePixelRatio || 1;
     let cancelled = false;
     let timerId: number | null = null;
 
@@ -246,37 +413,23 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
 
       if (!isDesktop) {
         if (isAutoScrolling) {
-          const maxSimScroll = Math.max(0, 680 - rect.height);
-          const stepPx = Math.max(48, Math.round(rect.height * 0.28));
-          const nextOffset = Math.min(maxSimScroll, simScrollRef.current + stepPx);
-          if (nextOffset <= simScrollRef.current) {
-            setIsAutoScrolling(false);
-            setStats((prev) => ({ ...prev, reachedEnd: true }));
-            return;
-          }
-          simScrollRef.current = nextOffset;
-          renderSimulatedScrollViewport(simFrameRef.current, null, rect, nextOffset, dpr);
-          const res = stitcherRef.current.appendFrame(simFrameRef.current);
-          setStats({
-            frameCount: res.frameCount,
-            width: rect.width,
-            height: Math.round(res.totalHeight / dpr),
-            reachedEnd: res.reachedLimit || nextOffset >= maxSimScroll,
-          });
-          paintLivePreview();
+          const stepPx = Math.max(44, Math.min(110, Math.round(rect.height * 0.28)));
+          applyWebSimScrollOffset(simScrollRef.current + stepPx);
         }
       } else {
-        // 桌面端：实时通过原生 capture_screen 抓取选区新帧进行增量拼接
         try {
-          const { captureBridge } = await import('../utils/captureBridge');
           if (isAutoScrolling) {
             await captureBridge.sendScrollWheelAt(
-              Math.round(rect.x + rect.width / 2),
-              Math.round(rect.y + rect.height / 2),
-              -360
+              Math.round(physicalCaptureRect.x + physicalCaptureRect.width / 2),
+              Math.round(physicalCaptureRect.y + physicalCaptureRect.height / 2),
+              -240
             );
+            // 留出 65ms 让浏览器/编辑器平滑滚动动画稳定后再抓帧，避免运动模糊并确保 ~70% 重叠率
+            await new Promise<void>((r) => window.setTimeout(r, 65));
           }
-          const frame = await captureBridge.captureRegionFrame(rect);
+          if (cancelled) return;
+
+          const frame = await captureBridge.captureRegionFrame(physicalCaptureRect);
           if (frame && !cancelled && stitcherRef.current) {
             const img = new Image();
             await new Promise<void>((resolve, reject) => {
@@ -286,12 +439,23 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
             });
             const fc = simFrameRef.current;
             if (fc) {
-              fc.width = img.naturalWidth || fc.width;
-              fc.height = img.naturalHeight || fc.height;
+              if (
+                img.naturalWidth > 0 &&
+                img.naturalHeight > 0 &&
+                (fc.width !== img.naturalWidth || fc.height !== img.naturalHeight)
+              ) {
+                fc.width = img.naturalWidth;
+                fc.height = img.naturalHeight;
+              }
               const fCtx = fc.getContext('2d', { willReadFrequently: true });
-              fCtx?.drawImage(img, 0, 0);
+              fCtx?.drawImage(img, 0, 0, fc.width, fc.height);
               const res = stitcherRef.current.appendFrame(fc);
+
               if (res.appended || res.reachedLimit) {
+                idleDuplicateCountRef.current = 0;
+                if (res.reachedLimit) {
+                  setIsAutoScrolling(false);
+                }
                 setStats({
                   frameCount: res.frameCount,
                   width: rect.width,
@@ -299,6 +463,13 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
                   reachedEnd: res.reachedLimit,
                 });
                 paintLivePreview();
+              } else if (isAutoScrolling && res.isDuplicate) {
+                idleDuplicateCountRef.current += 1;
+                // 连续 8 次投递滚轮后画面仍完全静止，说明已滚到底部，自动停止滚动
+                if (idleDuplicateCountRef.current >= 8 && res.frameCount >= 2) {
+                  setIsAutoScrolling(false);
+                  setStats((prev) => ({ ...prev, reachedEnd: true }));
+                }
               }
             }
           }
@@ -308,19 +479,30 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
       }
 
       if (!cancelled) {
-        timerId = window.setTimeout(() => void tick(), isDesktop ? 320 : 420);
+        const nextDelay = isDesktop ? (isAutoScrolling ? 210 : 170) : 340;
+        timerId = window.setTimeout(() => void tick(), nextDelay);
       }
     };
 
-    timerId = window.setTimeout(() => void tick(), isDesktop ? 260 : 320);
+    timerId = window.setTimeout(() => void tick(), isDesktop ? 180 : 260);
 
     return () => {
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [isAutoScrolling, isPaused, isDesktop, rect, paintLivePreview]);
+  }, [
+    isAutoScrolling,
+    isPaused,
+    isDesktop,
+    rect.width,
+    rect.height,
+    displayMeta?.scaleFactor,
+    physicalCaptureRect,
+    applyWebSimScrollOffset,
+    paintLivePreview,
+  ]);
 
-  // 键盘 Esc 退出
+  // 键盘 Esc 退出，Enter 快速复制完成
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -337,7 +519,9 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
     if (!stitcher) return;
     const dataUrl = stitcher.toDataUrl('png', 0.92);
     const s = stitcher.getStats();
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = isDesktop
+      ? displayMeta?.scaleFactor || window.devicePixelRatio || 1
+      : window.devicePixelRatio || 1;
     const logicalSize = {
       width: Math.max(1, Math.round(s.width / dpr)),
       height: Math.max(1, Math.round(s.height / dpr)),
@@ -347,13 +531,135 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
     else onPinImage(dataUrl, logicalSize);
   };
 
-  // 右侧预览面板避让：默认紧贴选区右侧，若右侧空间不足则自动放到左侧
-  const placeOnRight = rect.x + rect.width + 16 + PREVIEW_PANEL_WIDTH + 12 <= viewport.width;
-  const panelLeft = placeOnRight
-    ? rect.x + rect.width + 16
-    : Math.max(12, rect.x - PREVIEW_PANEL_WIDTH - 16);
-  const panelTop = Math.max(16, Math.min(rect.y, viewport.height - 460));
-  const panelMaxH = Math.max(240, viewport.height - panelTop - 20);
+  const renderPanelContent = () => (
+    <>
+      <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <ScrollText className="h-4 w-4 shrink-0 text-sky-400" />
+          <div className="min-w-0">
+            <div className="text-xs font-semibold">长截图实时拼接</div>
+            <div className="font-mono text-[10px] tabular-nums text-slate-400">
+              {stats.frameCount} 帧 · {stats.width} × {stats.height} px
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          aria-label="取消滚动截图"
+          onClick={onCancel}
+          className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-800 hover:text-white"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      {/* 状态副栏 */}
+      <div className="flex items-center justify-between border-b border-slate-800/80 bg-slate-900/70 px-3 py-1.5 text-[11px] text-slate-300">
+        <span className="truncate">
+          {stats.reachedEnd
+            ? '已到达页面底部'
+            : isPaused
+              ? '已暂停采集'
+              : isAutoScrolling
+                ? '正在自动向下滚动拼接...'
+                : '手动模式：在选区滑动滚轮拼接'}
+        </span>
+      </div>
+
+      {/* 长图增量预览滚动区 */}
+      <div
+        ref={previewScrollBoxRef}
+        className="min-h-[140px] flex-1 overflow-y-auto bg-slate-900/80 p-2.5"
+      >
+        <canvas
+          ref={previewCanvasRef}
+          data-testid="scroll-capture-preview-canvas"
+          className="mx-auto block w-full rounded border border-slate-700/70 bg-slate-950 shadow-sm"
+        />
+      </div>
+
+      {/* 底部控制按钮 */}
+      <div className="space-y-1.5 border-t border-slate-800 bg-slate-950/95 p-2.5">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              const nextPaused = !isPaused;
+              setIsPaused(nextPaused);
+              onNotify(nextPaused ? '已暂停滚动拼接' : '已继续滚动拼接');
+            }}
+            className="flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 text-[11px] font-medium whitespace-nowrap text-slate-200 transition-colors hover:bg-slate-800"
+          >
+            {isPaused ? (
+              <Play className="h-3 w-3 text-emerald-400" />
+            ) : (
+              <Pause className="h-3 w-3 text-amber-400" />
+            )}
+            <span>{isPaused ? '继续' : '暂停'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              idleDuplicateCountRef.current = 0;
+              setStats((prev) => ({ ...prev, reachedEnd: false }));
+              setIsAutoScrolling((prev) => !prev);
+            }}
+            className={`flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md border px-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
+              isAutoScrolling
+                ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
+                : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
+            }`}
+          >
+            <Mouse className="h-3 w-3" />
+            <span>{isAutoScrolling ? '自动滚动中' : '手动滚轮'}</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            aria-label="贴图长截图"
+            onClick={() => finishWithAction('pin')}
+            className="flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium whitespace-nowrap text-slate-200 hover:bg-slate-800"
+          >
+            <Pin className="h-3 w-3 text-sky-400" />
+            <span>贴图</span>
+          </button>
+          <button
+            type="button"
+            aria-label="保存长截图"
+            onClick={() => finishWithAction('save')}
+            className="flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium whitespace-nowrap text-slate-200 hover:bg-slate-800"
+          >
+            <Download className="h-3 w-3" />
+            <span>保存</span>
+          </button>
+          <button
+            type="button"
+            aria-label="完成并复制长截图"
+            onClick={() => finishWithAction('copy')}
+            className="flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md bg-sky-600 px-2.5 text-[11px] font-medium whitespace-nowrap text-white transition-colors hover:bg-sky-500"
+          >
+            <Copy className="h-3 w-3" />
+            <span>复制完成</span>
+            <Check className="h-3 w-3" />
+          </button>
+        </div>
+      </div>
+    </>
+  );
+
+  // 桌面端独立覆盖层窗口已收缩为预览面板自身尺寸：选区外框由 Win32 原生穿透窗绘制，面板直接填满当前小窗
+  if (isDesktop && isDesktopOverlay) {
+    return (
+      <aside
+        data-testid="scroll-capture-preview-panel"
+        className="flex h-screen w-screen select-none flex-col overflow-hidden rounded-xl border border-slate-700/90 bg-slate-950/95 text-slate-100 shadow-2xl"
+      >
+        {renderPanelContent()}
+      </aside>
+    );
+  }
 
   return (
     <div
@@ -378,33 +684,23 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
               : isPaused
                 ? '已暂停拼接'
                 : isAutoScrolling
-                  ? '正在滚动并实时拼接...'
-                  : '请向下滚动滚轮，自动拼接长图'}
+                  ? '正在自动滚动并实时拼接（也可滑动滚轮）'
+                  : '请向下滑动鼠标滚轮，实时拼接长图'}
           </span>
         </div>
       </div>
 
-      {/* Web 预览模式下，在选区内同步展示实时滚动的演示文档画面，让右侧预览一目了然 */}
+      {/* Web 预览模式下，在选区内同步绘制实时滚动的文档画布，视觉所见即右侧所拼 */}
       {!isDesktop && (
         <div
           style={{ left: rect.x, top: rect.y, width: rect.width, height: rect.height }}
-          className="pointer-events-none fixed overflow-hidden bg-slate-900"
+          className="pointer-events-none fixed overflow-hidden bg-slate-950"
         >
-          <div className="flex h-full w-full items-center justify-center p-4 text-center text-xs text-slate-300">
-            {rect.width >= 220 && rect.height >= 120 ? (
-              <div className="space-y-2">
-                <div className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/15 px-3 py-1 text-sky-300">
-                  <ScrollText className="h-3.5 w-3.5" />
-                  <span>滚动长截图实时采集中（演示源）</span>
-                </div>
-                <p className="text-[11px] text-slate-400">
-                  右侧面板正在实时显示拼接后的长图预览 · 桌面端会真实捕获并拼接选区滚动画面
-                </p>
-              </div>
-            ) : (
-              <ScrollText className="h-5 w-5 text-sky-400/80" />
-            )}
-          </div>
+          <canvas
+            ref={liveViewportCanvasRef}
+            data-testid="scroll-capture-live-viewport"
+            className="block h-full w-full"
+          />
         </div>
       )}
 
@@ -412,103 +708,14 @@ export const ScrollCaptureOverlay: React.FC<ScrollCaptureOverlayProps> = ({
       <aside
         data-testid="scroll-capture-preview-panel"
         style={{
-          left: panelLeft,
-          top: panelTop,
+          left: panelLayout.left,
+          top: panelLayout.top,
           width: PREVIEW_PANEL_WIDTH,
-          maxHeight: panelMaxH,
+          height: panelLayout.height,
         }}
         className="pointer-events-auto fixed z-50 flex flex-col overflow-hidden rounded-xl border border-slate-700/90 bg-slate-950/95 text-slate-100 shadow-2xl backdrop-blur-md"
       >
-        <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2.5">
-          <div className="flex min-w-0 items-center gap-2">
-            <ScrollText className="h-4 w-4 shrink-0 text-sky-400" />
-            <div className="min-w-0">
-              <div className="text-xs font-semibold">长截图实时预览</div>
-              <div className="font-mono text-[10px] tabular-nums text-slate-400">
-                {stats.frameCount} 帧 · {stats.width} × {stats.height} px
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            aria-label="取消滚动截图"
-            onClick={onCancel}
-            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-800 hover:text-white"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        {/* 长图增量预览滚动区 */}
-        <div
-          ref={previewScrollBoxRef}
-          className="min-h-[140px] flex-1 overflow-y-auto bg-slate-900/80 p-3"
-        >
-          <canvas
-            ref={previewCanvasRef}
-            data-testid="scroll-capture-preview-canvas"
-            className="mx-auto block w-full rounded border border-slate-700/70 bg-slate-950 shadow-sm"
-          />
-        </div>
-
-        {/* 底部控制按钮 */}
-        <div className="space-y-2 border-t border-slate-800 bg-slate-950/90 p-2.5">
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                setIsPaused((prev) => !prev);
-                onNotify(isPaused ? '已继续滚动拼接' : '已暂停滚动拼接');
-              }}
-              className="flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 text-[11px] font-medium text-slate-200 transition-colors hover:bg-slate-800"
-            >
-              {isPaused ? <Play className="h-3 w-3 text-emerald-400" /> : <Pause className="h-3 w-3 text-amber-400" />}
-              <span>{isPaused ? '继续' : '暂停'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setIsAutoScrolling((prev) => !prev)}
-              className={`flex h-7 flex-1 cursor-pointer items-center justify-center rounded-md border px-2 text-[11px] font-medium transition-colors ${
-                isAutoScrolling
-                  ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
-                  : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
-              }`}
-            >
-              {isAutoScrolling ? '自动滚动中' : '自动滚动'}
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              aria-label="贴图长截图"
-              onClick={() => finishWithAction('pin')}
-              className="flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
-            >
-              <Pin className="h-3 w-3 text-sky-400" />
-              <span>贴图</span>
-            </button>
-            <button
-              type="button"
-              aria-label="保存长截图"
-              onClick={() => finishWithAction('save')}
-              className="flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
-            >
-              <Download className="h-3 w-3" />
-              <span>保存</span>
-            </button>
-            <button
-              type="button"
-              aria-label="完成并复制长截图"
-              onClick={() => finishWithAction('copy')}
-              className="flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md bg-sky-600 px-2.5 text-[11px] font-medium text-white transition-colors hover:bg-sky-500"
-            >
-              <Copy className="h-3 w-3" />
-              <span>复制完成</span>
-              <Check className="h-3 w-3" />
-            </button>
-          </div>
-        </div>
+        {renderPanelContent()}
       </aside>
     </div>
   );

@@ -501,6 +501,12 @@ fn invalidate_overlay_session(state: &AppNativeState) -> u64 {
 
 fn force_hide_overlay_window(app: &AppHandle) {
     let ui_state = app.state::<AppNativeState>();
+    if !ui_state.recording_active.load(Ordering::Acquire) {
+        if let Ok(mut guard) = ui_state.active_recording_border_rect.lock() {
+            *guard = None;
+        }
+        ui_state.backend.update_recording_border(None, false);
+    }
     if let Some(overlay) = app.get_webview_window("capture-overlay") {
         // 先设鼠标穿透再取消置顶并隐藏，确保即便系统短时保留 HWND 也绝不吞噬桌面点击
         let _ = overlay.set_ignore_cursor_events(true);
@@ -1359,6 +1365,70 @@ fn set_overlay_recording_pill_mode(
     Ok(())
 }
 
+/// 切换桌面端滚动长截图悬浮预览面板模式：
+/// - `active = true`：将 `capture-overlay` 收缩至右侧/左侧 280px 预览面板物理矩形，同时用原生穿透外框标出 `capture_rect`；
+///   这样被截图的目标应用窗口 100% 裸露在屏幕表面，既能直接接收用户物理滚轮与 `send_scroll_wheel_at`，又避免 `BitBlt` 抓到覆盖层自身静态画布！
+/// - `active = false`：清除穿透外框
+#[tauri::command]
+fn set_overlay_scroll_capture_mode(
+    app: AppHandle,
+    active: bool,
+    panel_rect: Option<CaptureRect>,
+    capture_rect: Option<CaptureRect>,
+) -> Result<(), String> {
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let ui_state = app_ui.state::<AppNativeState>();
+        let Some(overlay) = app_ui.get_webview_window("capture-overlay") else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        if let Ok(raw) = overlay.hwnd() {
+            ui_state.backend.prepare_overlay_window(raw.0 as isize);
+        }
+
+        if active {
+            let _ = invalidate_overlay_session(&ui_state);
+            if let Some(cr) = capture_rect {
+                if let Ok(mut guard) = ui_state.active_recording_border_rect.lock() {
+                    *guard = Some(cr);
+                }
+                ui_state.backend.update_recording_border(Some(cr), false);
+            }
+            if let Some(pr) = panel_rect {
+                let _ = overlay.set_ignore_cursor_events(false);
+                let target_w = pr.width.max(180);
+                let target_h = pr.height.max(180);
+                #[cfg(target_os = "windows")]
+                if let Ok(raw) = overlay.hwnd() {
+                    ui_state.backend.position_overlay_no_activate(
+                        raw.0 as isize,
+                        CaptureRect {
+                            x: pr.x,
+                            y: pr.y,
+                            width: target_w,
+                            height: target_h,
+                        },
+                    );
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = overlay.set_always_on_top(true);
+                    let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(pr.x, pr.y)));
+                    let _ = overlay.set_size(Size::Physical(PhysicalSize::new(target_w, target_h)));
+                    let _ = overlay.show();
+                }
+            }
+        } else {
+            if let Ok(mut guard) = ui_state.active_recording_border_rect.lock() {
+                *guard = None;
+            }
+            ui_state.backend.update_recording_border(None, false);
+        }
+    });
+    Ok(())
+}
+
 #[tauri::command]
 async fn pick_folder(
     app: AppHandle,
@@ -2032,6 +2102,7 @@ pub fn run() {
             hide_main_window,
             set_overlay_click_through,
             set_overlay_recording_pill_mode,
+            set_overlay_scroll_capture_mode,
             set_overlay_result_toast_mode,
             open_in_folder,
             download_and_install_update,

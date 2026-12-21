@@ -1,12 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const PACK_ID: &str = "opus-mt-zh-en-int8-v1";
@@ -662,19 +662,56 @@ pub fn translate_with_installed_pack(
             .map_err(|e| format!("向本地翻译引擎写入文本失败：{e}"))?;
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("等待本地翻译引擎结果失败：{e}"))?;
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            buf
+        })
+    });
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("本地离线翻译引擎响应超时（>12s），已自动中止。".into());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("等待本地翻译引擎结果失败：{e}"));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(format!(
             "本地离线翻译执行失败：{}",
             stderr.trim().chars().take(200).collect::<String>()
         ));
     }
 
-    let parsed: NmtRunnerResponse = serde_json::from_slice(&output.stdout)
+    let parsed: NmtRunnerResponse = serde_json::from_slice(&stdout_bytes)
         .map_err(|e| format!("解析本地翻译引擎输出失败：{e}"))?;
 
     Ok(LocalPackTranslateResult {
