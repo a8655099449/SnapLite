@@ -1180,6 +1180,25 @@ test('local offline language detection and pure zero-external-API contracts hold
   assert.ok(libRs.includes('run_local_ocr') && libRs.includes('send_scroll_wheel_at'));
   assert.ok(winRs.includes('Windows.Media.Ocr.OcrEngine') && winRs.includes('CREATE_NO_WINDOW'));
   assert.equal(modRs.includes('PlatformError::Unsupported'), false);
+  assert.equal(winRs.includes('PlatformError::Native'), false);
+  const enumBlockMatch = modRs.match(/pub enum PlatformError \{([\s\S]*?)\}/);
+  assert.ok(enumBlockMatch, 'PlatformError enum must exist in mod.rs');
+  const validVariants = new Set(
+    [...enumBlockMatch[1].matchAll(/^\s*([A-Z][A-Za-z0-9_]*)\s*\(/gm)].map((m) => m[1])
+  );
+  for (const rsContent of [modRs, winRs, libRs]) {
+    for (const match of rsContent.matchAll(/PlatformError::([A-Z][A-Za-z0-9_]*)/g)) {
+      assert.ok(
+        validVariants.has(match[1]),
+        `Unknown PlatformError variant: PlatformError::${match[1]}`
+      );
+    }
+  }
+  const winSuperImport = winRs.match(/use super::\{([\s\S]*?)\};/);
+  assert.ok(
+    winSuperImport && /\bLocalOcrResult\b/.test(winSuperImport[1]),
+    'windows.rs must import LocalOcrResult from super'
+  );
   assert.ok(ffiRs.includes('MOUSEEVENTF_WHEEL') && ffiRs.includes('SetCursorPos') && ffiRs.includes('mouse_event'));
 
   assert.ok(overlayTsx.includes('pixelSnapshot') && overlayTsx.includes('contentRegionIndex'));

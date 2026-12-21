@@ -37,10 +37,10 @@ use windows::Win32::System::Com::{
 
 use super::win32_ffi::*;
 use super::{
-    CaptureFrame, CaptureRect, NativeShortcutAction, NativeShortcutBindings, PermissionState,
-    PermissionStatusValue, PinCreated, PinImagePayload, PinPatch, PlatformCaptureBackend,
-    PlatformError, PlatformResult, RecordingMode, RecordingStarted, RecordingSummary,
-    StartRecordingOptions, WindowRectInfo,
+    CaptureFrame, CaptureRect, LocalOcrResult, NativeShortcutAction, NativeShortcutBindings,
+    PermissionState, PermissionStatusValue, PinCreated, PinImagePayload, PinPatch,
+    PlatformCaptureBackend, PlatformError, PlatformResult, RecordingMode, RecordingStarted,
+    RecordingSummary, StartRecordingOptions, WindowRectInfo,
 };
 
 // ============================================================================
@@ -3183,7 +3183,7 @@ pub fn wait_for_parent_pid_exit(pid: u32, timeout_ms: u32) {
 
 fn relaunch_win32_as_admin() -> PlatformResult<()> {
     let exe = std::env::current_exe()
-        .map_err(|e| PlatformError::Native(format!("无法获取当前程序路径：{e}")))?;
+        .map_err(|e| PlatformError::InternalError(format!("无法获取当前程序路径：{e}")))?;
     let exe_w = to_wide_null(&exe.to_string_lossy());
     let dir_w = exe.parent().map(|p| to_wide_null(&p.to_string_lossy()));
     let op_w = to_wide_null("runas");
@@ -3200,7 +3200,7 @@ fn relaunch_win32_as_admin() -> PlatformResult<()> {
         )
     };
     if res <= 32 {
-        return Err(PlatformError::Native(format!(
+        return Err(PlatformError::InternalError(format!(
             "未能以管理员权限启动（用户取消或被系统拒绝，代码 {res}）"
         )));
     }
