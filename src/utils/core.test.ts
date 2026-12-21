@@ -26,7 +26,37 @@ import {
   getTextAnnotationFontSize,
 } from './annotationRenderer';
 import { formatColorValue, hexToRgb, isLightColor, rgbToHex } from './color';
+import {
+  buildContentRegionIndex,
+  findSnapTargetsAtPoint,
+} from './contentRegionDetector';
 import { getAnnotationToolCursor } from './cursors';
+import { samplePixelFromSnapshot } from './pixelBuffer';
+import {
+  findVerticalScrollShift,
+  rgbaToCompactGrayFrame,
+} from './scrollStitcher';
+import {
+  computeTranslationBlockLayout,
+  wrapTranslationText,
+} from './translationRenderer';
+import {
+  formatOcrLinesToDocument,
+  normalizeOcrLineText,
+} from './ocrLayoutFormatter';
+import {
+  detectTextLanguageLocal,
+  resolveTargetLanguage,
+} from './localTranslator';
+import {
+  LIGHTWEIGHT_TRANSLATION_PACK,
+  buildModelPackMirrors,
+  createDefaultOfflinePackStatus,
+  formatMegabytes,
+  getModelPackPhaseLabel,
+  shouldAutoTriggerSilentDownload,
+  validateModelMirrorUrl,
+} from './offlineModelManager';
 import {
   clampRectToViewport,
   computeFloatingToolbarPosition,
@@ -921,3 +951,286 @@ test('in-app background auto-updater validates URLs, picks NSIS setup exe, stage
   assert.ok(cardTsx.includes('下载并安装') && cardTsx.includes('更新并重启') && cardTsx.includes('跳过'));
   assert.ok(settingsTsx.includes('下载并安装') && settingsTsx.includes('更新并重启'));
 });
+
+test('game hotkey priority boost, stale keyup unlock, and administrator relaunch handoff contracts hold', () => {
+  const root = process.cwd();
+  const ffiRs = fs.readFileSync(path.join(root, 'src-tauri/src/platform/win32_ffi.rs'), 'utf8');
+  const winRs = fs.readFileSync(path.join(root, 'src-tauri/src/platform/windows.rs'), 'utf8');
+  const libRs = fs.readFileSync(path.join(root, 'src-tauri/src/lib.rs'), 'utf8');
+  const bridgeTs = fs.readFileSync(path.join(root, 'src/utils/captureBridge.ts'), 'utf8');
+  const settingsTsx = fs.readFileSync(path.join(root, 'src/components/SettingsModal.tsx'), 'utf8');
+
+  // 1. Win32 FFI 提权探测、线程优先级提升与 ShellExecuteW runas 声明
+  for (const sym of [
+    'THREAD_PRIORITY_HIGHEST',
+    'SetThreadPriority',
+    'OpenProcess',
+    'WaitForSingleObject',
+    'OpenProcessToken',
+    'GetTokenInformation',
+    'ShellExecuteW',
+  ]) {
+    assert.ok(ffiRs.includes(sym), `win32_ffi.rs missing ${sym}`);
+  }
+
+  // 2. 低级键盘钩子线程提升至最高优先级 + 1.2s 抬起丢失自动解锁防 F1 永久失灵
+  for (const sym of [
+    'THREAD_PRIORITY_HIGHEST',
+    'SetThreadPriority',
+    'HOOK_HELD_STALE_MS',
+    'HOOK_HELD_AT_MS',
+    'is_win32_process_elevated',
+    'relaunch_win32_as_admin',
+    'wait_for_parent_pid_exit',
+    'ShellExecuteW',
+  ]) {
+    assert.ok(winRs.includes(sym), `windows.rs missing ${sym}`);
+  }
+
+  // 3. Tauri 命令与托盘入口 + single-instance 之前等待旧进程退出交接
+  assert.ok(libRs.includes('is_running_as_admin') && libRs.includes('relaunch_as_admin'));
+  assert.ok(libRs.includes('--wait-pid='));
+  const waitPidIdx = libRs.indexOf('wait_for_parent_pid_exit');
+  const singleInstanceIdx = libRs.indexOf('tauri_plugin_single_instance::init');
+  assert.ok(
+    waitPidIdx > 0 && singleInstanceIdx > waitPidIdx,
+    'wait_for_parent_pid_exit must run BEFORE tauri_plugin_single_instance::init'
+  );
+
+  // 4. 前端桥接与设置页管理员一键重启入口
+  assert.ok(bridgeTs.includes('isRunningAsAdmin') && bridgeTs.includes('relaunchAsAdmin'));
+  assert.ok(
+    settingsTsx.includes('game-hotkey-elevation-row') && settingsTsx.includes('以管理员重启')
+  );
+});
+
+test('contentRegionDetector snaps tightly to embedded UI cards inside windows and keeps outer window as Tab fallback', () => {
+  const width = 400;
+  const height = 280;
+  const data = new Uint8ClampedArray(width * height * 4);
+  // 背景深色 #0F172A
+  for (let i = 0; i < width * height; i += 1) {
+    data[i * 4] = 15;
+    data[i * 4 + 1] = 23;
+    data[i * 4 + 2] = 42;
+    data[i * 4 + 3] = 255;
+  }
+  // 窗口内绘制一个亮蓝色内嵌卡片 (x: 80..260, y: 60..170)
+  for (let y = 60; y < 170; y += 1) {
+    for (let x = 80; x < 260; x += 1) {
+      const idx = (y * width + x) * 4;
+      data[idx] = 240;
+      data[idx + 1] = 249;
+      data[idx + 2] = 255;
+      data[idx + 3] = 255;
+    }
+  }
+  // 卡片内部绘制模拟文字横条，验证不会被文字切碎
+  for (let y = 92; y < 98; y += 1) {
+    for (let x = 100; x < 210; x += 1) {
+      const idx = (y * width + x) * 4;
+      data[idx] = 30;
+      data[idx + 1] = 41;
+      data[idx + 2] = 59;
+    }
+  }
+
+  const snap = { width, height, data };
+  const sample = samplePixelFromSnapshot(snap, 120, 120);
+  assert.deepEqual(sample, { r: 240, g: 249, b: 255 });
+  assert.deepEqual(samplePixelFromSnapshot(snap, -10, 9999), { r: 15, g: 23, b: 42 });
+
+  const windows = [
+    {
+      id: 'win-outer',
+      title: 'Browser',
+      appName: 'chrome.exe',
+      zOrder: 1,
+      rect: { x: 20, y: 20, width: 360, height: 240 },
+    },
+  ];
+  const index = buildContentRegionIndex(snap, width, height, windows);
+  assert.ok(index);
+
+  const targets = findSnapTargetsAtPoint(150, 120, windows, index, true);
+  assert.ok(targets.length >= 2, 'should return both inner content card and outer window');
+  assert.equal(targets[0]?.kind, 'content');
+  assert.ok(Math.abs(targets[0]!.rect.x - 80) <= 12);
+  assert.ok(Math.abs(targets[0]!.rect.y - 60) <= 12);
+  assert.ok(targets[0]!.rect.width < 230 && targets[0]!.rect.width > 140);
+  assert.equal(targets[1]?.kind, 'window');
+  assert.equal(targets[1]?.id, 'win-outer');
+});
+
+test('scrollStitcher detects exact vertical scroll offset and skips duplicate frames', () => {
+  const width = 160;
+  const height = 220;
+  const docHeight = 320;
+  const doc = new Uint8ClampedArray(width * docHeight * 4);
+  // 生成有明显纵向纹理与水平段落条纹的长文档像素
+  for (let y = 0; y < docHeight; y += 1) {
+    const band = Math.floor(y / 14);
+    const val = (band * 53 + (y % 14 === 0 ? 120 : 0)) % 255;
+    for (let x = 0; x < width; x += 1) {
+      const idx = (y * width + x) * 4;
+      const v = (val + (x % 23 === 0 ? 60 : 0)) % 255;
+      doc[idx] = v;
+      doc[idx + 1] = v;
+      doc[idx + 2] = v;
+      doc[idx + 3] = 255;
+    }
+  }
+
+  const sliceAt = (offsetY: number) =>
+    doc.slice(offsetY * width * 4, (offsetY + height) * width * 4);
+
+  const g0 = rgbaToCompactGrayFrame(sliceAt(0), width, height);
+  const gDup = rgbaToCompactGrayFrame(sliceAt(0), width, height);
+  const dupMatch = findVerticalScrollShift(g0, gDup);
+  assert.equal(dupMatch.isDuplicate, true);
+  assert.equal(dupMatch.shiftPx, 0);
+
+  const gScrolled = rgbaToCompactGrayFrame(sliceAt(42), width, height);
+  const scrollMatch = findVerticalScrollShift(g0, gScrolled);
+  assert.equal(scrollMatch.isDuplicate, false);
+  assert.equal(scrollMatch.matched, true);
+  assert.equal(scrollMatch.shiftPx, 42);
+  assert.ok(scrollMatch.meanAbsError < 1.5);
+});
+
+test('translationRenderer wraps mixed CJK/Latin cleanly and auto-fixes low-contrast foreground color', () => {
+  const wrapped = wrapTranslationText('SnapLite 超轻量截图工具支持 OCR 与原位翻译', 150, 14);
+  assert.ok(wrapped.length >= 2);
+  assert.ok(wrapped.every((ln) => ln.length > 0));
+
+  const layout = computeTranslationBlockLayout(
+    {
+      box: [100, 100, 220, 620],
+      original: 'Warm Overlay Latency',
+      translated: '预热覆盖层弹出延迟极低，按 F1 即刻响应',
+      bgHex: '#0F172A',
+      fgHex: '#111827', // 刻意传入低对比深色字，验证自动修正为浅色高对比度字
+    },
+    600,
+    400
+  );
+  assert.equal(layout.fgHex, '#F8FAFC');
+  assert.ok(layout.fontSize >= 10 && layout.fontSize <= 26);
+  assert.ok(layout.lines.length >= 1);
+});
+
+test('offline ocrLayoutFormatter fixes Chinese spacing and reconstructs headings, tables, code blocks, and paragraphs', () => {
+  assert.equal(normalizeOcrLineText('你 好 世 界 ， SnapLite v0.2.1'), '你好世界，SnapLite v0.2.1');
+  assert.equal(normalizeOcrLineText('export interface PlatformBackend'), 'export interface PlatformBackend');
+
+  const doc = formatOcrLinesToDocument(
+    [
+      { text: 'SnapLite 离线识别', x: 20, y: 12, width: 220, height: 28 },
+      { text: '名称', x: 20, y: 60, width: 48, height: 16 },
+      { text: '耗时', x: 160, y: 60, width: 48, height: 16 },
+      { text: '截图', x: 20, y: 84, width: 48, height: 16 },
+      { text: '18ms', x: 160, y: 84, width: 48, height: 16 },
+      { text: 'const ok = true;', x: 20, y: 130, width: 160, height: 16 },
+      { text: 'return ok;', x: 36, y: 152, width: 100, height: 16 },
+      { text: '这是第一行没有结束句号的', x: 20, y: 200, width: 220, height: 16 },
+      { text: '连续中文自然段内容。', x: 20, y: 222, width: 180, height: 16 },
+    ],
+    400,
+    300
+  );
+
+  assert.ok(doc.markdown.includes('# SnapLite 离线识别'));
+  assert.ok(doc.markdown.includes('| 名称 | 耗时 |'));
+  assert.ok(doc.markdown.includes('| --- | --- |'));
+  assert.ok(doc.markdown.includes('| 截图 | 18ms |'));
+  assert.ok(doc.markdown.includes('```'));
+  assert.ok(doc.markdown.includes('const ok = true;'));
+  assert.ok(doc.markdown.includes('这是第一行没有结束句号的连续中文自然段内容。'));
+  assert.ok(doc.paragraphs.length >= 4);
+});
+
+test('local offline language detection and pure zero-external-API contracts hold', () => {
+  assert.equal(detectTextLanguageLocal('这是一个纯中文截图说明文字'), 'zh');
+  assert.equal(detectTextLanguageLocal('Warm overlay popup latency is under 18ms'), 'en');
+  assert.equal(detectTextLanguageLocal('これは日本語のスクリーンショットです'), 'ja');
+  assert.equal(detectTextLanguageLocal('안녕하세요 스크린샷 테스트입니다'), 'ko');
+
+  assert.equal(resolveTargetLanguage('en', 'auto'), 'zh-Hans');
+  assert.equal(resolveTargetLanguage('zh', 'auto'), 'en');
+  assert.equal(resolveTargetLanguage('en', 'ja'), 'ja');
+
+  const root = process.cwd();
+  assert.equal(fs.existsSync(path.join(root, 'server.ts')), false);
+  const pkgJson = fs.readFileSync(path.join(root, 'package.json'), 'utf8');
+  const visionClientTs = fs.readFileSync(path.join(root, 'src/utils/visionClient.ts'), 'utf8');
+  const overlayTsx = fs.readFileSync(path.join(root, 'src/components/CaptureOverlay.tsx'), 'utf8');
+  const scrollTsx = fs.readFileSync(path.join(root, 'src/components/ScrollCaptureOverlay.tsx'), 'utf8');
+  const libRs = fs.readFileSync(path.join(root, 'src-tauri/src/lib.rs'), 'utf8');
+  const winRs = fs.readFileSync(path.join(root, 'src-tauri/src/platform/windows.rs'), 'utf8');
+  const modRs = fs.readFileSync(path.join(root, 'src-tauri/src/platform/mod.rs'), 'utf8');
+  const ffiRs = fs.readFileSync(path.join(root, 'src-tauri/src/platform/win32_ffi.rs'), 'utf8');
+
+  // 严禁依赖外部云端模型接口或 API Key
+  assert.equal(pkgJson.includes('@google/genai'), false);
+  assert.equal(pkgJson.includes('server.ts'), false);
+  assert.equal(visionClientTs.includes('/api/vision/'), false);
+  assert.equal(visionClientTs.includes('GEMINI_API_KEY'), false);
+
+  // 桌面端原生离线 OCR + 滚轮辅助 + Mod 错误枚举修复契约
+  assert.ok(libRs.includes('run_local_ocr') && libRs.includes('send_scroll_wheel_at'));
+  assert.ok(winRs.includes('Windows.Media.Ocr.OcrEngine') && winRs.includes('CREATE_NO_WINDOW'));
+  assert.equal(modRs.includes('PlatformError::Unsupported'), false);
+  assert.ok(ffiRs.includes('MOUSEEVENTF_WHEEL') && ffiRs.includes('SetCursorPos') && ffiRs.includes('mouse_event'));
+
+  assert.ok(overlayTsx.includes('pixelSnapshot') && overlayTsx.includes('contentRegionIndex'));
+  assert.ok(overlayTsx.includes('OCR') && overlayTsx.includes('翻译') && overlayTsx.includes('长截图'));
+  assert.ok(scrollTsx.includes('scroll-capture-preview-panel') && scrollTsx.includes('ScrollStitcher'));
+});
+
+test('offlineModelManager validates HTTPS mirrors, builds fallback list, formats progress, and Rust background downloader contracts hold', () => {
+  assert.equal(validateModelMirrorUrl(''), true);
+  assert.equal(validateModelMirrorUrl('https://cdn.example.com/model.zip'), true);
+  assert.equal(validateModelMirrorUrl('http://insecure.example.com/model.zip'), false);
+  assert.equal(validateModelMirrorUrl('https://bad.example.com/a"b.zip'), false);
+
+  const mirrors = buildModelPackMirrors('https://my-oss.example.cn/snaplite-pack.zip');
+  assert.equal(mirrors[0], 'https://my-oss.example.cn/snaplite-pack.zip');
+  assert.equal(mirrors[1], LIGHTWEIGHT_TRANSLATION_PACK.defaultMirrors[0]);
+  assert.equal(mirrors[2], LIGHTWEIGHT_TRANSLATION_PACK.defaultMirrors[1]);
+
+  const baseStatus = createDefaultOfflinePackStatus();
+  assert.equal(shouldAutoTriggerSilentDownload(true, baseStatus), true);
+  assert.equal(shouldAutoTriggerSilentDownload(false, baseStatus), false);
+  assert.equal(
+    shouldAutoTriggerSilentDownload(true, { ...baseStatus, phase: 'paused', percent: 32 }),
+    true
+  );
+  assert.equal(
+    shouldAutoTriggerSilentDownload(true, { ...baseStatus, phase: 'ready', installed: true, runnerReady: true }),
+    false
+  );
+  assert.equal(formatMegabytes(50 * 1024 * 1024), '50.0 MB');
+  assert.ok(getModelPackPhaseLabel({ ...baseStatus, phase: 'downloading', percent: 45 }).includes('45%'));
+  assert.ok(
+    getModelPackPhaseLabel({ ...baseStatus, phase: 'ready', installed: true, runnerReady: true }).includes('100%')
+  );
+
+  const root = process.cwd();
+  const offlineRs = fs.readFileSync(path.join(root, 'src-tauri/src/offline_models.rs'), 'utf8');
+  const libRs = fs.readFileSync(path.join(root, 'src-tauri/src/lib.rs'), 'utf8');
+  const settingsTsx = fs.readFileSync(path.join(root, 'src/components/SettingsModal.tsx'), 'utf8');
+  const appTsx = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+
+  assert.ok(offlineRs.includes('curl.exe') && offlineRs.includes('"-C"') && offlineRs.includes('CREATE_NO_WINDOW'));
+  assert.ok(offlineRs.includes('tar.exe') && offlineRs.includes('sha256_file_hex'));
+  assert.ok(offlineRs.includes('snaplite://model-pack-progress'));
+  assert.ok(libRs.includes('get_offline_translation_pack_status'));
+  assert.ok(libRs.includes('start_download_offline_translation_pack'));
+  assert.ok(libRs.includes('cancel_offline_translation_pack_download'));
+  assert.ok(libRs.includes('delete_offline_translation_pack'));
+  assert.ok(libRs.includes('translate_with_local_pack'));
+  assert.ok(settingsTsx.includes('offline-translation-pack-section'));
+  assert.ok(appTsx.includes('shouldAutoTriggerSilentDownload'));
+});
+
+

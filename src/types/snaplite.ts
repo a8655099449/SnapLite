@@ -156,6 +156,8 @@ export interface AppSettings {
   launchAtLogin: boolean;
   autoCheckUpdates: boolean;
   githubRepo: string;
+  autoDownloadTranslationPack: boolean;
+  translationPackMirrorUrl: string;
 }
 
 export type SettingsTabId = 'general' | 'capture' | 'recording' | 'history' | 'about';

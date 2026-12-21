@@ -12,6 +12,11 @@ import type {
 } from '../types/snaplite';
 import { getSimulatedDesktopWindows } from './desktopSceneRenderer';
 import { StreamingGifEncoder } from './gifEncoder';
+import {
+  LIGHTWEIGHT_TRANSLATION_PACK,
+  createDefaultOfflinePackStatus,
+  type OfflineModelPackStatus,
+} from './offlineModelManager';
 import type { UpdateInstallProgress } from './updater';
 
 type TauriInvokeFn = <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -946,4 +951,186 @@ export const captureBridge = {
     if (!invoke) return null;
     return invoke<{ targetVersion: string } | null>('get_pending_update_restart');
   },
+
+  async isRunningAsAdmin(): Promise<boolean> {
+    const invoke = getTauriInvoke();
+    if (!invoke) return false;
+    return invoke<boolean>('is_running_as_admin');
+  },
+
+  async relaunchAsAdmin(): Promise<{ ok: boolean; simulated?: boolean; error?: string }> {
+    const invoke = getTauriInvoke();
+    if (!invoke) {
+      return { ok: true, simulated: true };
+    }
+    try {
+      const ok = await invoke<boolean>('relaunch_as_admin');
+      return { ok };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : '无法以管理员身份重启',
+      };
+    }
+  },
+
+  async captureRegionFrame(rect: CaptureRect): Promise<CaptureFrame | null> {
+    const invoke = getTauriInvoke();
+    if (!invoke) return null;
+    return invoke<CaptureFrame>('capture_screen', { rect });
+  },
+
+  async sendScrollWheelAt(x: number, y: number, delta: number): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    await invoke<void>('send_scroll_wheel_at', { x, y, delta }).catch(() => {});
+  },
+
+  async runLocalOcr(
+    pngBytes: Uint8Array,
+    preferredLang?: string
+  ): Promise<{
+    language: string;
+    imageWidth: number;
+    imageHeight: number;
+    lines: Array<{
+      text: string;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      words: Array<{ text: string; x: number; y: number; width: number; height: number }>;
+    }>;
+  } | null> {
+    const invoke = getTauriInvoke();
+    if (!invoke) return null;
+    return invoke('run_local_ocr', {
+      pngBytes: Array.from(pngBytes),
+      preferredLang: preferredLang ?? null,
+    });
+  },
+
+  async getOfflineTranslationPackStatus(): Promise<OfflineModelPackStatus> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<OfflineModelPackStatus>('get_offline_translation_pack_status');
+    }
+    return webPackStatus;
+  },
+
+  async startDownloadOfflineTranslationPack(
+    customMirrorUrl?: string,
+    onWebProgress?: (status: OfflineModelPackStatus) => void
+  ): Promise<OfflineModelPackStatus> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<OfflineModelPackStatus>('start_download_offline_translation_pack', {
+        customMirrorUrl: customMirrorUrl?.trim() ? customMirrorUrl.trim() : null,
+      });
+    }
+    // Web 沙箱预览模式：仅模拟进度交互以验证设置页暂停/续传/清理流程，桌面端运行真实 curl.exe 静默下载
+    if (webPackTimer !== null) {
+      window.clearInterval(webPackTimer);
+      webPackTimer = null;
+    }
+    const baseBytes =
+      webPackStatus.phase === 'paused' ? webPackStatus.downloadedBytes : 0;
+    const total = LIGHTWEIGHT_TRANSLATION_PACK.estimatedBytes;
+    webPackStatus = {
+      ...createDefaultOfflinePackStatus(),
+      phase: 'downloading',
+      downloadedBytes: baseBytes,
+      totalBytes: total,
+      percent: Math.round((baseBytes / total) * 100),
+      activeMirror: customMirrorUrl?.trim() || LIGHTWEIGHT_TRANSLATION_PACK.defaultMirrors[0],
+      installDir: 'C:\\Users\\Demo\\AppData\\Local\\SnapLite\\models\\opus-mt-zh-en-int8-v1',
+    };
+    onWebProgress?.(webPackStatus);
+
+    webPackTimer = window.setInterval(() => {
+      const nextBytes = Math.min(total, webPackStatus.downloadedBytes + Math.round(total * 0.14));
+      const pct = Math.min(100, Math.round((nextBytes / total) * 100));
+      if (nextBytes >= total) {
+        if (webPackTimer !== null) {
+          window.clearInterval(webPackTimer);
+          webPackTimer = null;
+        }
+        webPackStatus = {
+          ...webPackStatus,
+          phase: 'ready',
+          installed: true,
+          downloadedBytes: total,
+          totalBytes: total,
+          diskBytes: total,
+          percent: 100,
+          runnerReady: true,
+          activeMirror: null,
+          error: null,
+        };
+      } else {
+        webPackStatus = {
+          ...webPackStatus,
+          phase: 'downloading',
+          downloadedBytes: nextBytes,
+          totalBytes: total,
+          diskBytes: nextBytes,
+          percent: pct,
+        };
+      }
+      onWebProgress?.(webPackStatus);
+    }, 320);
+
+    return webPackStatus;
+  },
+
+  async cancelOfflineTranslationPackDownload(): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      await invoke<void>('cancel_offline_translation_pack_download');
+      return;
+    }
+    if (webPackTimer !== null) {
+      window.clearInterval(webPackTimer);
+      webPackTimer = null;
+    }
+    if (webPackStatus.phase === 'downloading') {
+      webPackStatus = {
+        ...webPackStatus,
+        phase: 'paused',
+        error: null,
+      };
+    }
+  },
+
+  async deleteOfflineTranslationPack(): Promise<OfflineModelPackStatus> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<OfflineModelPackStatus>('delete_offline_translation_pack');
+    }
+    if (webPackTimer !== null) {
+      window.clearInterval(webPackTimer);
+      webPackTimer = null;
+    }
+    webPackStatus = createDefaultOfflinePackStatus();
+    return webPackStatus;
+  },
+
+  async translateWithLocalPack(
+    sourceLang: string,
+    targetLang: string,
+    texts: string[]
+  ): Promise<{ sourceLang: string; targetLang: string; translations: string[] }> {
+    const invoke = getTauriInvoke();
+    if (!invoke) {
+      throw new Error('Web 预览环境不支持本地推理可执行文件；请在 Windows 桌面端使用。');
+    }
+    return invoke('translate_with_local_pack', {
+      sourceLang,
+      targetLang,
+      texts,
+    });
+  },
 };
+
+let webPackStatus: OfflineModelPackStatus = createDefaultOfflinePackStatus();
+let webPackTimer: number | null = null;

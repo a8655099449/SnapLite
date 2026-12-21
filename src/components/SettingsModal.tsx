@@ -10,7 +10,10 @@ import {
   FolderOpen,
   Info,
   Keyboard,
+  Languages,
+  Pause,
   Pin,
+  Play,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -42,6 +45,14 @@ import {
   detectShortcutConflicts,
   formatKeyboardEventToShortcut,
 } from '../utils/shortcuts';
+import {
+  LIGHTWEIGHT_TRANSLATION_PACK,
+  createDefaultOfflinePackStatus,
+  formatMegabytes,
+  getModelPackPhaseLabel,
+  validateModelMirrorUrl,
+  type OfflineModelPackStatus,
+} from '../utils/offlineModelManager';
 import {
   pickPreferredInstallerAsset,
   type UpdateCheckResult,
@@ -158,10 +169,85 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     ok: true,
     errors: {},
   });
+  const [isAdmin, setIsAdmin] = useState(false);
+  const isDesktop = isTauriDesktopRuntime();
+  const [packStatus, setPackStatus] = useState<OfflineModelPackStatus>(() =>
+    createDefaultOfflinePackStatus()
+  );
+  const [mirrorDraft, setMirrorDraft] = useState<string>(
+    settings.translationPackMirrorUrl ?? ''
+  );
+
+  useEffect(() => {
+    setMirrorDraft(settings.translationPackMirrorUrl ?? '');
+  }, [settings.translationPackMirrorUrl]);
+
+  useEffect(() => {
+    let active = true;
+    void captureBridge
+      .getOfflineTranslationPackStatus()
+      .then((s) => {
+        if (active) setPackStatus(s);
+      })
+      .catch(() => {});
+
+    let unlisten: (() => void) | undefined;
+    void listenTauriEvent<OfflineModelPackStatus>(
+      'snaplite://model-pack-progress',
+      (payload) => {
+        if (active && payload) setPackStatus(payload);
+      }
+    ).then((fn) => {
+      unlisten = fn;
+    });
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleStartPackDownload = async () => {
+    const trimmed = mirrorDraft.trim();
+    if (!validateModelMirrorUrl(trimmed)) {
+      onNotify('自定义镜像源仅支持合法的 https:// 链接');
+      return;
+    }
+    if (trimmed !== (settings.translationPackMirrorUrl ?? '')) {
+      onUpdateSettings({ translationPackMirrorUrl: trimmed });
+    }
+    try {
+      const next = await captureBridge.startDownloadOfflineTranslationPack(
+        trimmed,
+        (progress) => setPackStatus(progress)
+      );
+      setPackStatus(next);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '无法启动离线翻译包下载');
+    }
+  };
+
+  const handlePausePackDownload = async () => {
+    await captureBridge.cancelOfflineTranslationPackDownload();
+    const next = await captureBridge.getOfflineTranslationPackStatus();
+    setPackStatus(next);
+    onNotify('已暂停离线翻译包下载，后续可断点续传');
+  };
+
+  const handleDeletePack = async () => {
+    try {
+      const next = await captureBridge.deleteOfflineTranslationPack();
+      setPackStatus(next);
+      onNotify('已清理本地离线翻译模型包并释放磁盘空间');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '清理离线翻译模型包失败');
+    }
+  };
 
   useEffect(() => {
     void captureBridge.checkPermissions().then(setPermissions);
     void captureBridge.getShortcutRegistrationStatus().then(setShortcutStatus);
+    void captureBridge.isRunningAsAdmin().then(setIsAdmin).catch(() => {});
 
     // 桌面端真实同步系统注册表中的开机自启动勾选态，并监听托盘菜单切换事件
     if (isTauriDesktopRuntime()) {
@@ -507,6 +593,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     )}
                   </div>
 
+                  {/* 游戏热键穿透（Windows 管理员权限模式） */}
+                  <div
+                    data-testid="game-hotkey-elevation-row"
+                    className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs ${
+                      isAdmin
+                        ? 'border-emerald-500/35 bg-emerald-500/8 text-emerald-800 dark:text-emerald-200'
+                        : 'border-slate-200 bg-slate-50/70 text-slate-600 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-300'
+                    }`}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <ShieldCheck
+                        className={`h-4 w-4 shrink-0 ${isAdmin ? 'text-emerald-500' : 'text-sky-500'}`}
+                      />
+                      <span className="leading-snug">
+                        {isAdmin
+                          ? '当前已以管理员身份运行，可穿透全屏与管理员权限游戏的热键拦截。'
+                          : '管理员/反作弊游戏会拦截普通权限的 F1，切换为管理员模式后可正常触发。'}
+                      </span>
+                    </div>
+                    {!isAdmin && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await captureBridge.relaunchAsAdmin();
+                          if (res.simulated) {
+                            onNotify('桌面端将弹出 UAC 授权并以管理员身份重启，以穿透游戏内 F1 热键');
+                          } else if (!res.ok) {
+                            onNotify(res.error || '已取消或无法以管理员身份重启');
+                          }
+                        }}
+                        className="shrink-0 cursor-pointer rounded-md bg-sky-600 px-3 py-1.5 text-[11px] font-medium whitespace-nowrap text-white transition-colors hover:bg-sky-500"
+                      >
+                        以管理员重启
+                      </button>
+                    )}
+                  </div>
+
                   {!shortcutStatus.ok && Object.keys(shortcutStatus.errors).length > 0 && (
                     <div
                       data-testid="shortcut-os-error-banner"
@@ -773,6 +896,159 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <option value="resetScale">双击重置为 100% 原始尺寸</option>
                       <option value="none">不执行动作（防误触）</option>
                     </select>
+                  </div>
+                </section>
+
+                <section
+                  data-testid="offline-translation-pack-section"
+                  className="space-y-3 border-t border-slate-200 pt-5 dark:border-slate-800"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        <Languages className="h-3.5 w-3.5 text-sky-500" />
+                        <span>{LIGHTWEIGHT_TRANSLATION_PACK.name}</span>
+                        <span className="font-mono text-[10px] font-normal text-slate-400">
+                          {LIGHTWEIGHT_TRANSLATION_PACK.sizeLabel}
+                        </span>
+                      </h3>
+                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                        安装包本体保持 ~2.5 MB，模型下载完成后断网可用、终身免 API Key。
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700/80 dark:bg-slate-800/40">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div
+                          data-testid="offline-pack-status-label"
+                          className="text-xs font-medium text-slate-800 dark:text-slate-100"
+                        >
+                          {getModelPackPhaseLabel(packStatus)}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                          {packStatus.phase === 'ready'
+                            ? `已占用磁盘 ${formatMegabytes(packStatus.diskBytes)}`
+                            : `${formatMegabytes(packStatus.downloadedBytes)} / ${formatMegabytes(packStatus.totalBytes || LIGHTWEIGHT_TRANSLATION_PACK.estimatedBytes)}`}
+                          {!isDesktop ? ' · 网页预览仅演示进度交互' : ''}
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {packStatus.phase === 'downloading' ? (
+                          <button
+                            type="button"
+                            onClick={() => void handlePausePackDownload()}
+                            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                          >
+                            <Pause className="h-3 w-3" />
+                            <span>暂停</span>
+                          </button>
+                        ) : packStatus.phase === 'ready' ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeletePack()}
+                            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-rose-200 bg-white px-2.5 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:border-rose-500/30 dark:bg-slate-800 dark:text-rose-300 dark:hover:bg-rose-500/10"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>清理模型</span>
+                          </button>
+                        ) : packStatus.phase === 'paused' ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleStartPackDownload()}
+                              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md bg-sky-600 px-2.5 text-xs font-medium text-white hover:bg-sky-500"
+                            >
+                              <Play className="h-3 w-3" />
+                              <span>继续下载</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeletePack()}
+                              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-slate-300 bg-white px-2 text-xs text-slate-600 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                              title="放弃并清理临时缓存"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={packStatus.phase === 'extracting'}
+                            onClick={() => void handleStartPackDownload()}
+                            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md bg-sky-600 px-2.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-60"
+                          >
+                            <Download className="h-3 w-3" />
+                            <span>{packStatus.phase === 'error' ? '重试下载' : '立即下载'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {(packStatus.phase === 'downloading' ||
+                      packStatus.phase === 'paused' ||
+                      packStatus.phase === 'extracting') && (
+                      <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                        <div
+                          className={`h-full transition-all duration-200 ${
+                            packStatus.phase === 'paused' ? 'bg-amber-400' : 'bg-sky-500'
+                          }`}
+                          style={{ width: `${Math.min(100, Math.max(2, packStatus.percent))}%` }}
+                        />
+                      </div>
+                    )}
+
+                    {packStatus.error && (
+                      <div className="mt-2 text-[11px] leading-snug text-amber-600 dark:text-amber-300">
+                        {packStatus.error}
+                      </div>
+                    )}
+                  </div>
+
+                  <label className="flex items-center justify-between py-1 cursor-pointer">
+                    <div>
+                      <div className="text-sm font-medium">安装启动后自动在后台静默下载</div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        支持断点续传，优先使用国内镜像源，失败后自动回退 GitHub Release
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.autoDownloadTranslationPack}
+                      onChange={(e) =>
+                        onUpdateSettings({ autoDownloadTranslationPack: e.target.checked })
+                      }
+                      className="h-4 w-4 rounded accent-sky-600"
+                    />
+                  </label>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="translation-pack-mirror-input"
+                      className="block text-xs font-medium text-slate-600 dark:text-slate-300"
+                    >
+                      自定义镜像源地址（可选）
+                    </label>
+                    <input
+                      id="translation-pack-mirror-input"
+                      type="url"
+                      value={mirrorDraft}
+                      placeholder="留空默认使用 releases.kkjss.top + GitHub 兜底"
+                      onChange={(e) => setMirrorDraft(e.target.value)}
+                      onBlur={() => {
+                        const trimmed = mirrorDraft.trim();
+                        if (validateModelMirrorUrl(trimmed)) {
+                          if (trimmed !== (settings.translationPackMirrorUrl ?? '')) {
+                            onUpdateSettings({ translationPackMirrorUrl: trimmed });
+                          }
+                        } else {
+                          onNotify('自定义镜像源仅支持合法的 https:// 链接');
+                        }
+                      }}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-[11px] text-slate-800 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                    />
                   </div>
                 </section>
               </div>

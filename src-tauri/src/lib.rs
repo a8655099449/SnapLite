@@ -1,3 +1,4 @@
+pub mod offline_models;
 pub mod platform;
 pub mod updater;
 
@@ -8,13 +9,13 @@ use std::process::Command;
 use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc, Mutex,
+    mpsc, Arc, Mutex,
 };
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use platform::{
-    create_platform_backend, CaptureFrame, CaptureRect, NativeShortcutAction,
+    create_platform_backend, CaptureFrame, CaptureRect, LocalOcrResult, NativeShortcutAction,
     NativeShortcutBindings, PermissionState, PinCreated, PinImagePayload, PinPatch,
     PlatformCaptureBackend, RecordingStarted, RecordingSummary, StartRecordingOptions,
     WindowRectInfo,
@@ -89,6 +90,7 @@ pub struct AppNativeState {
     pub tray_pause_item: Mutex<Option<MenuItem<Wry>>>,
     pub tray_stop_item: Mutex<Option<MenuItem<Wry>>>,
     pub pending_update_restart: Mutex<Option<updater::PendingUpdateRestart>>,
+    pub model_manager: Arc<offline_models::OfflineModelManagerState>,
 }
 
 fn default_start_capture_shortcut() -> String {
@@ -1567,9 +1569,114 @@ fn restart_to_apply_update(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn is_running_as_admin(state: State<'_, AppNativeState>) -> bool {
+    state.backend.is_elevated()
+}
+
+fn trigger_relaunch_as_admin(app: &AppHandle) -> Result<bool, String> {
+    let state = app.state::<AppNativeState>();
+    if state.backend.is_elevated() {
+        return Ok(false);
+    }
+    state
+        .backend
+        .relaunch_as_admin()
+        .map_err(|e| e.to_string())?;
+    app.exit(0);
+    Ok(true)
+}
+
+#[tauri::command]
+fn relaunch_as_admin(app: AppHandle) -> Result<bool, String> {
+    trigger_relaunch_as_admin(&app)
+}
+
+#[tauri::command]
+fn send_scroll_wheel_at(
+    state: State<'_, AppNativeState>,
+    x: i32,
+    y: i32,
+    delta: i32,
+) -> Result<(), String> {
+    state
+        .backend
+        .send_scroll_wheel_at(x, y, delta)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_local_ocr(
+    app: AppHandle,
+    png_bytes: Vec<u8>,
+    preferred_lang: Option<String>,
+) -> Result<LocalOcrResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppNativeState>();
+        state
+            .backend
+            .recognize_local_ocr(&png_bytes, preferred_lang.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_offline_translation_pack_status(
+    app: AppHandle,
+    state: State<'_, AppNativeState>,
+) -> Result<offline_models::OfflineModelPackStatus, String> {
+    Ok(offline_models::get_status(&app, &state.model_manager))
+}
+
+#[tauri::command]
+fn start_download_offline_translation_pack(
+    app: AppHandle,
+    custom_mirror_url: Option<String>,
+    state: State<'_, AppNativeState>,
+) -> Result<offline_models::OfflineModelPackStatus, String> {
+    offline_models::start_download_in_background(
+        app,
+        Arc::clone(&state.model_manager),
+        custom_mirror_url,
+    )
+}
+
+#[tauri::command]
+fn cancel_offline_translation_pack_download(
+    state: State<'_, AppNativeState>,
+) -> Result<(), String> {
+    offline_models::cancel_download(&state.model_manager);
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_offline_translation_pack(
+    app: AppHandle,
+    state: State<'_, AppNativeState>,
+) -> Result<offline_models::OfflineModelPackStatus, String> {
+    offline_models::delete_pack(&app, &state.model_manager)
+}
+
+#[tauri::command]
+async fn translate_with_local_pack(
+    app: AppHandle,
+    source_lang: String,
+    target_lang: String,
+    texts: Vec<String>,
+) -> Result<offline_models::LocalPackTranslateResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        offline_models::translate_with_installed_pack(&app, &source_lang, &target_lang, texts)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<AppNativeState>();
     let initial_autostart = state.backend.get_launch_at_login().unwrap_or(false);
+    let is_elevated = state.backend.is_elevated();
 
     let capture_now = MenuItem::with_id(app, "capture_now", "立即截图 (F1)", true, None::<&str>)?;
     let record_now =
@@ -1588,6 +1695,17 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
         "开机自启动",
         true,
         initial_autostart,
+        None::<&str>,
+    )?;
+    let relaunch_admin = MenuItem::with_id(
+        app,
+        "relaunch_as_admin",
+        if is_elevated {
+            "已以管理员模式运行（穿透游戏热键）"
+        } else {
+            "以管理员身份重启（穿透游戏热键）"
+        },
+        !is_elevated,
         None::<&str>,
     )?;
     let show_main = MenuItem::with_id(app, "show_main", "偏好设置...", true, None::<&str>)?;
@@ -1621,6 +1739,7 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             &toggle_pins,
             &separator,
             &launch_at_login,
+            &relaunch_admin,
             &show_main,
             &quit_app,
         ],
@@ -1684,6 +1803,9 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                     }
                 }
             }
+            "relaunch_as_admin" => {
+                let _ = trigger_relaunch_as_admin(app_handle);
+            }
             "show_main" => show_and_focus_main_window(app_handle),
             "quit_app" => {
                 app_handle.exit(0);
@@ -1730,6 +1852,17 @@ fn initialize_default_autostart(app: &AppHandle, state: &AppNativeState) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 提权重启交接：等待旧的普通权限实例先退出释放 single-instance 互斥锁，避免 UAC 提权启动冲突
+    #[cfg(target_os = "windows")]
+    for arg in std::env::args().skip(1) {
+        if let Some(pid_str) = arg.strip_prefix("--wait-pid=") {
+            if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                platform::windows::wait_for_parent_pid_exit(pid, 4000);
+            }
+            break;
+        }
+    }
+
     let native_state = AppNativeState {
         backend: create_platform_backend(),
         close_to_tray: AtomicBool::new(true),
@@ -1757,6 +1890,7 @@ pub fn run() {
         tray_pause_item: Mutex::new(None),
         tray_stop_item: Mutex::new(None),
         pending_update_restart: Mutex::new(None),
+        model_manager: Arc::new(offline_models::OfflineModelManagerState::default()),
     };
 
     let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
@@ -1902,7 +2036,16 @@ pub fn run() {
             open_in_folder,
             download_and_install_update,
             get_pending_update_restart,
-            restart_to_apply_update
+            restart_to_apply_update,
+            is_running_as_admin,
+            relaunch_as_admin,
+            send_scroll_wheel_at,
+            run_local_ocr,
+            get_offline_translation_pack_status,
+            start_download_offline_translation_pack,
+            cancel_offline_translation_pack_download,
+            delete_offline_translation_pack,
+            translate_with_local_pack
         ])
         .run(tauri::generate_context!())
         .expect("error while running SnapLite desktop application");

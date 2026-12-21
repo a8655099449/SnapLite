@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { CaptureOverlay } from './components/CaptureOverlay';
 import { PinLayer } from './components/PinLayer';
+import { ScrollCaptureOverlay } from './components/ScrollCaptureOverlay';
 import {
   MINI_RECORDING_PILL_HEIGHT,
   MINI_RECORDING_PILL_WIDTH,
@@ -76,6 +77,7 @@ import {
   normalizeWindowsToLogical,
 } from './utils/geometry';
 import { formatFileNameFromTemplate } from './utils/naming';
+import { shouldAutoTriggerSilentDownload } from './utils/offlineModelManager';
 import { matchesShortcut } from './utils/shortcuts';
 import {
   checkForUpdates,
@@ -127,6 +129,7 @@ export default function App() {
 
   const [recordingState, setRecordingState] = useState<ActiveRecordingState | null>(null);
   const [recordingResult, setRecordingResult] = useState<RecordingResult | null>(null);
+  const [scrollCaptureRect, setScrollCaptureRect] = useState<CaptureRect | null>(null);
 
   const [settingsModal, setSettingsModal] = useState<{
     open: boolean;
@@ -448,6 +451,29 @@ export default function App() {
       }
     );
   }, [isOverlayWindow, settings.autoCheckUpdates, settings.githubRepo, handleApplyUpdateResult]);
+
+  // 桌面端启动后延迟 5s 在后台静默下载轻量离线翻译包（不弹窗、不阻塞首次 F1 截图、支持断点续传）
+  useEffect(() => {
+    if (!isDesktopMainWindow || !settings.autoDownloadTranslationPack) return;
+    const timer = window.setTimeout(() => {
+      void captureBridge
+        .getOfflineTranslationPackStatus()
+        .then((status) => {
+          if (shouldAutoTriggerSilentDownload(settings.autoDownloadTranslationPack, status)) {
+            return captureBridge.startDownloadOfflineTranslationPack(
+              settings.translationPackMirrorUrl
+            );
+          }
+          return undefined;
+        })
+        .catch(() => {});
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [
+    isDesktopMainWindow,
+    settings.autoDownloadTranslationPack,
+    settings.translationPackMirrorUrl,
+  ]);
 
   // Web 预览模式首次启动展示轻量托盘就绪提示（桌面端由原生 Win32 右下角非抢焦点卡片承接）
   const startupNoticeShownRef = useRef(false);
@@ -1843,6 +1869,55 @@ export default function App() {
           onSaveImage={(url, rect) => void handleSaveCaptureImage(url, rect)}
           onPinSelection={(url, rect) => void createPinFromDataUrl(url, rect, true)}
           onStartRegionRecording={handleEnterRegionRecording}
+          onStartScrollCapture={(rect) => {
+            cancelPendingOverlayPresent();
+            setCaptureOverlayState({ open: false, intent: 'capture' });
+            setScrollCaptureRect(rect);
+          }}
+          onNotify={showToast}
+        />
+      )}
+
+      {/* 4.5 滚动长截图与右侧实时拼接预览面板 */}
+      {scrollCaptureRect && (
+        <ScrollCaptureOverlay
+          rect={scrollCaptureRect}
+          sourceCanvas={desktopCanvasRef.current}
+          onCopyAndClose={(dataUrl, size) => {
+            setScrollCaptureRect(null);
+            void handleCopyAndClose(dataUrl, {
+              x: scrollCaptureRect.x,
+              y: scrollCaptureRect.y,
+              width: size.width,
+              height: size.height,
+            });
+          }}
+          onSaveImage={(dataUrl, size) => {
+            setScrollCaptureRect(null);
+            void handleSaveCaptureImage(dataUrl, {
+              x: scrollCaptureRect.x,
+              y: scrollCaptureRect.y,
+              width: size.width,
+              height: size.height,
+            });
+          }}
+          onPinImage={(dataUrl, size) => {
+            setScrollCaptureRect(null);
+            void createPinFromDataUrl(
+              dataUrl,
+              {
+                x: scrollCaptureRect.x,
+                y: scrollCaptureRect.y,
+                width: Math.min(size.width, Math.round(window.innerWidth * 0.5)),
+                height: Math.min(size.height, Math.round(window.innerHeight * 0.72)),
+              },
+              true
+            );
+          }}
+          onCancel={() => {
+            setScrollCaptureRect(null);
+            void closeCaptureOverlayCleanly();
+          }}
           onNotify={showToast}
         />
       )}

@@ -16,7 +16,7 @@ const GRID_CELLS = 11; // 奇数保证中心像素唯一对齐十字准星
 const CELL_PX = 11;
 const ZOOM_CANVAS_SIZE = GRID_CELLS * CELL_PX; // 121px
 
-export const PixelMagnifier: React.FC<PixelMagnifierProps> = ({
+export const PixelMagnifier: React.FC<PixelMagnifierProps> = React.memo(({
   cursorX,
   cursorY,
   viewport,
@@ -136,4 +136,4 @@ export const PixelMagnifier: React.FC<PixelMagnifierProps> = ({
       </div>
     </div>
   );
-};
+});

@@ -50,6 +50,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   launchAtLogin: true,
   autoCheckUpdates: false, // 默认关闭后台与启动自动轮询
   githubRepo: DEFAULT_GITHUB_REPO,
+  autoDownloadTranslationPack: true, // 默认在后台静默下载轻量离线翻译包（~98 MB）
+  translationPackMirrorUrl: '',
 };
 
 export const DEFAULT_AUDIO_MIGRATION_KEY = 'snaplite.migration.default_audio_v1';
@@ -78,6 +80,14 @@ export function loadPersistedSettings(storage = safeStorage): AppSettings {
     recordSystemAudio,
     launchAtLogin:
       saved.launchAtLogin === undefined ? true : saved.launchAtLogin,
+    autoDownloadTranslationPack:
+      saved.autoDownloadTranslationPack === undefined
+        ? true
+        : saved.autoDownloadTranslationPack,
+    translationPackMirrorUrl:
+      typeof saved.translationPackMirrorUrl === 'string'
+        ? saved.translationPackMirrorUrl
+        : '',
     shortcuts: {
       startCapture: savedShortcuts.startCapture ?? DEFAULT_SETTINGS.shortcuts.startCapture,
       pauseRecording: savedShortcuts.pauseRecording ?? DEFAULT_SETTINGS.shortcuts.pauseRecording,

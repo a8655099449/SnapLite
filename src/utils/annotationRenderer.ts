@@ -1,5 +1,14 @@
 import type { AnnotationItem, CaptureRect } from '../types/snaplite';
 import { isLightColor, hexToRgb } from './color';
+import {
+  getOrCreatePixelSnapshot,
+  samplePixelFromSnapshot,
+  type PixelBufferSnapshot,
+} from './pixelBuffer';
+import {
+  renderTranslatedBlocksToContext,
+  type TranslationBlock,
+} from './translationRenderer';
 
 /**
  * 将标注项列表渲染到选区 Canvas 上（坐标均为相对于选区左上角的 CSS 像素坐标）
@@ -9,8 +18,12 @@ export function renderAnnotationsToContext(
   items: AnnotationItem[],
   sourceCanvas: HTMLCanvasElement | null,
   selection: CaptureRect,
-  dpr: number
+  dpr: number,
+  pixelSnapshot?: PixelBufferSnapshot | null
 ): void {
+  const hasMosaic = items.some((it) => it.tool === 'mosaic');
+  const cachedSnap = hasMosaic ? (pixelSnapshot ?? getOrCreatePixelSnapshot(sourceCanvas)) : null;
+
   for (const item of items) {
     ctx.save();
     ctx.lineCap = 'round';
@@ -88,27 +101,18 @@ export function renderAnnotationsToContext(
       const ry = Math.max(0, Math.min(y1, y2));
       const rw = Math.min(selection.width - rx, Math.abs(x2 - x1));
       const rh = Math.min(selection.height - ry, Math.abs(y2 - y1));
-      if (rw > 2 && rh > 2 && sourceCanvas) {
+      if (rw > 2 && rh > 2 && cachedSnap) {
         const blockSize = Math.max(8, item.strokeWidth * 2.5);
-        const sCtx = sourceCanvas.getContext('2d');
         for (let bx = rx; bx < rx + rw; bx += blockSize) {
           for (let by = ry; by < ry + rh; by += blockSize) {
             const bw = Math.min(blockSize, rx + rw - bx);
             const bh = Math.min(blockSize, ry + rh - by);
-            const sampleX = Math.min(
-              sourceCanvas.width - 1,
-              Math.max(0, Math.round((selection.x + bx + bw / 2) * dpr))
+            const px = samplePixelFromSnapshot(
+              cachedSnap,
+              (selection.x + bx + bw / 2) * dpr,
+              (selection.y + by + bh / 2) * dpr
             );
-            const sampleY = Math.min(
-              sourceCanvas.height - 1,
-              Math.max(0, Math.round((selection.y + by + bh / 2) * dpr))
-            );
-            if (sCtx) {
-              const px = sCtx.getImageData(sampleX, sampleY, 1, 1).data;
-              ctx.fillStyle = `rgb(${px[0]}, ${px[1]}, ${px[2]})`;
-            } else {
-              ctx.fillStyle = '#64748b';
-            }
+            ctx.fillStyle = `rgb(${px.r}, ${px.g}, ${px.b})`;
             ctx.fillRect(bx, by, bw + 0.4, bh + 0.4);
           }
         }
@@ -217,14 +221,18 @@ export function findTextAnnotationAtPoint(
 }
 
 /**
- * 合成最终裁剪底图 + 全部矢量标注，输出高清 DataURL
+ * 合成最终裁剪底图 + 可选原位翻译层 + 全部矢量标注，输出高清 DataURL
  */
 export function composeAnnotatedSelection(
   sourceCanvas: HTMLCanvasElement,
   selection: CaptureRect,
   annotations: AnnotationItem[],
   format: 'png' | 'jpg' | 'webp' = 'png',
-  quality = 0.92
+  quality = 0.92,
+  options?: {
+    pixelSnapshot?: PixelBufferSnapshot | null;
+    translationBlocks?: TranslationBlock[] | null;
+  }
 ): string {
   const dpr = window.devicePixelRatio || 1;
   const out = document.createElement('canvas');
@@ -245,9 +253,14 @@ export function composeAnnotatedSelection(
     out.height
   );
 
+  const snap = options?.pixelSnapshot ?? getOrCreatePixelSnapshot(sourceCanvas);
+
   ctx.save();
   ctx.scale(dpr, dpr);
-  renderAnnotationsToContext(ctx, annotations, sourceCanvas, selection, dpr);
+  if (options?.translationBlocks && options.translationBlocks.length > 0) {
+    renderTranslatedBlocksToContext(ctx, options.translationBlocks, selection, snap, dpr);
+  }
+  renderAnnotationsToContext(ctx, annotations, sourceCanvas, selection, dpr, snap);
   ctx.restore();
 
   const mime =

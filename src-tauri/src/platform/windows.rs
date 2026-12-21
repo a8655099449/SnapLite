@@ -2809,6 +2809,7 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
         HOOK_RECORDING_PAUSED.store(paused, Ordering::Relaxed);
         if paused {
             HOOK_HELD_VK.store(0, Ordering::Relaxed);
+            HOOK_HELD_AT_MS.store(0, Ordering::Relaxed);
         }
     }
 
@@ -2816,6 +2817,7 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
         HOOK_RECORDING_ACTIVE.store(active, Ordering::Release);
         if !active {
             HOOK_HELD_VK.store(0, Ordering::Relaxed);
+            HOOK_HELD_AT_MS.store(0, Ordering::Relaxed);
         }
     }
 
@@ -2864,6 +2866,30 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
             accent_color,
         );
     }
+
+    fn is_elevated(&self) -> bool {
+        is_win32_process_elevated()
+    }
+
+    fn relaunch_as_admin(&self) -> PlatformResult<()> {
+        relaunch_win32_as_admin()
+    }
+
+    fn send_scroll_wheel_at(&self, x: i32, y: i32, delta: i32) -> PlatformResult<()> {
+        unsafe {
+            let _ = SetCursorPos(x, y);
+            mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta as DWORD, 0);
+        }
+        Ok(())
+    }
+
+    fn recognize_local_ocr(
+        &self,
+        png_bytes: &[u8],
+        preferred_lang: Option<&str>,
+    ) -> PlatformResult<LocalOcrResult> {
+        run_windows_local_ocr(png_bytes, preferred_lang)
+    }
 }
 
 // ============================================================================
@@ -2886,6 +2912,8 @@ static HOOK_RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOK_INSTALLED_OK: AtomicBool = AtomicBool::new(false);
 static HOOK_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static HOOK_HELD_VK: AtomicU32 = AtomicU32::new(0);
+static HOOK_HELD_AT_MS: AtomicU64 = AtomicU64::new(0);
+const HOOK_HELD_STALE_MS: u64 = 1200;
 static HOOK_ACTION_TX: OnceLock<mpsc::Sender<NativeShortcutAction>> = OnceLock::new();
 
 fn map_token_to_win32_vk(token: &str) -> Option<u8> {
@@ -2986,6 +3014,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
             if msg == WM_KEYUP || msg == WM_SYSKEYUP {
                 if HOOK_HELD_VK.load(Ordering::Relaxed) == kb.vkCode {
                     HOOK_HELD_VK.store(0, Ordering::Relaxed);
+                    HOOK_HELD_AT_MS.store(0, Ordering::Relaxed);
                 }
             } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                 let mut mods: u32 = 0;
@@ -3025,7 +3054,13 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 };
 
                 if let Some(action) = matched {
-                    if HOOK_HELD_VK.swap(kb.vkCode, Ordering::Relaxed) != kb.vkCode {
+                    let now = now_epoch_ms();
+                    let prev_vk = HOOK_HELD_VK.load(Ordering::Relaxed);
+                    let prev_at = HOOK_HELD_AT_MS.load(Ordering::Relaxed);
+                    // 全屏游戏或 Alt-Tab 吞噬抬起事件超过 1.2s 时自动解锁，避免 F1 永久失灵
+                    if prev_vk != kb.vkCode || now.saturating_sub(prev_at) > HOOK_HELD_STALE_MS {
+                        HOOK_HELD_VK.store(kb.vkCode, Ordering::Relaxed);
+                        HOOK_HELD_AT_MS.store(now, Ordering::Relaxed);
                         if let Some(tx) = HOOK_ACTION_TX.get() {
                             let _ = tx.send(action);
                         }
@@ -3061,6 +3096,8 @@ fn install_win32_ll_keyboard_hook(
     let _ = thread::Builder::new()
         .name("snaplite-kbd-ll-hook".into())
         .spawn(move || unsafe {
+            // 提升底层键盘钩子线程优先级，防止全屏游戏高负载导致回调超时被系统跳过
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             let hmod = GetModuleHandleW(std::ptr::null());
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0);
             if hook == 0 {
@@ -3097,6 +3134,7 @@ fn update_win32_ll_keyboard_bindings(bindings: &NativeShortcutBindings) -> [bool
     HOOK_BINDING_TOGGLE_PINS.store(b3, Ordering::Relaxed);
     HOOK_BINDING_PAUSE_RECORD.store(b4, Ordering::Relaxed);
     HOOK_HELD_VK.store(0, Ordering::Relaxed);
+    HOOK_HELD_AT_MS.store(0, Ordering::Relaxed);
 
     let hook_live = HOOK_INSTALLED_OK.load(Ordering::Acquire);
     [
@@ -3106,6 +3144,67 @@ fn update_win32_ll_keyboard_bindings(bindings: &NativeShortcutBindings) -> [bool
         hook_live && b3 != 0,
         hook_live && b4 != 0,
     ]
+}
+
+pub fn is_win32_process_elevated() -> bool {
+    unsafe {
+        let mut token: HANDLE = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len: DWORD = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_INFORMATION_CLASS_ELEVATION,
+            (&mut elevation as *mut TOKEN_ELEVATION) as *mut c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as DWORD,
+            &mut ret_len,
+        );
+        let _ = CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+pub fn wait_for_parent_pid_exit(pid: u32, timeout_ms: u32) {
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle != 0 {
+            let _ = WaitForSingleObject(handle, timeout_ms);
+            let _ = CloseHandle(handle);
+        } else {
+            thread::sleep(Duration::from_millis(120));
+        }
+    }
+}
+
+fn relaunch_win32_as_admin() -> PlatformResult<()> {
+    let exe = std::env::current_exe()
+        .map_err(|e| PlatformError::Native(format!("无法获取当前程序路径：{e}")))?;
+    let exe_w = to_wide_null(&exe.to_string_lossy());
+    let dir_w = exe.parent().map(|p| to_wide_null(&p.to_string_lossy()));
+    let op_w = to_wide_null("runas");
+    let args_w = to_wide_null(&format!("--wait-pid={}", std::process::id()));
+
+    let res = unsafe {
+        ShellExecuteW(
+            0,
+            op_w.as_ptr(),
+            exe_w.as_ptr(),
+            args_w.as_ptr(),
+            dir_w.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if res <= 32 {
+        return Err(PlatformError::Native(format!(
+            "未能以管理员权限启动（用户取消或被系统拒绝，代码 {res}）"
+        )));
+    }
+    Ok(())
 }
 
 fn disable_win32_dwm_transitions(raw_hwnd: isize) {
@@ -3848,3 +3947,177 @@ fn write_win32_launch_at_login(enabled: bool) -> PlatformResult<bool> {
         }
     }
 }
+
+/// 调用 Windows 10/11 内置离线 WinRT OCR 引擎（Windows.Media.Ocr）
+/// - 零联网、免 API Key、不增加安装包体积
+/// - 自动返回行与词级精确坐标，供前端还原 Markdown 排版与原位译文覆盖
+fn run_windows_local_ocr(
+    png_bytes: &[u8],
+    preferred_lang: Option<&str>,
+) -> PlatformResult<LocalOcrResult> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if png_bytes.is_empty() {
+        return Err(PlatformError::InvalidArgument("empty image bytes".into()));
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_path = std::env::temp_dir().join(format!(
+        "snaplite-ocr-{}-{stamp}.png",
+        std::process::id()
+    ));
+
+    fs::write(&temp_path, png_bytes)
+        .map_err(|e| PlatformError::InternalError(format!("write temp ocr png failed: {e}")))?;
+
+    let ps_script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function Await($WinRtTask, $ResultType) {
+  $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+  $netTask = $asTask.Invoke($null, @($WinRtTask))
+  $netTask.Wait(-1) | Out-Null
+  return $netTask.Result
+}
+[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null
+[Windows.Globalization.Language,Windows.Globalization,ContentType=WindowsRuntime] | Out-Null
+
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:SNAPLITE_OCR_PATH)) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+
+$engine = $null
+if ($env:SNAPLITE_OCR_LANG) {
+  try {
+    $langObj = [Windows.Globalization.Language]::new($env:SNAPLITE_OCR_LANG)
+    if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($langObj)) {
+      $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langObj)
+    }
+  } catch {}
+}
+if (-not $engine) {
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+}
+if (-not $engine) {
+  foreach ($code in @('zh-Hans-CN', 'zh-CN', 'en-US')) {
+    try {
+      $fallback = [Windows.Globalization.Language]::new($code)
+      if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($fallback)) {
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($fallback)
+        if ($engine) { break }
+      }
+    } catch {}
+  }
+}
+if (-not $engine) {
+  throw 'NO_WINDOWS_OCR_LANGUAGE_PACK'
+}
+
+$ocrResult = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+$lines = New-Object System.Collections.Generic.List[object]
+foreach ($line in $ocrResult.Lines) {
+  $minX = [double]::PositiveInfinity
+  $minY = [double]::PositiveInfinity
+  $maxX = 0.0
+  $maxY = 0.0
+  $words = New-Object System.Collections.Generic.List[object]
+  foreach ($word in $line.Words) {
+    $r = $word.BoundingRect
+    if ($r.X -lt $minX) { $minX = $r.X }
+    if ($r.Y -lt $minY) { $minY = $r.Y }
+    if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
+    if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+    $words.Add([ordered]@{
+      text = $word.Text
+      x = [math]::Round($r.X, 1)
+      y = [math]::Round($r.Y, 1)
+      width = [math]::Round($r.Width, 1)
+      height = [math]::Round($r.Height, 1)
+    })
+  }
+  if ($words.Count -eq 0) { continue }
+  $lines.Add([ordered]@{
+    text = $line.Text
+    x = [math]::Round($minX, 1)
+    y = [math]::Round($minY, 1)
+    width = [math]::Round([math]::Max(1.0, $maxX - $minX), 1)
+    height = [math]::Round([math]::Max(1.0, $maxY - $minY), 1)
+    words = $words
+  })
+}
+
+$payload = [ordered]@{
+  language = $engine.RecognizerLanguage.LanguageTag
+  imageWidth = [int]$decoder.PixelWidth
+  imageHeight = [int]$decoder.PixelHeight
+  lines = $lines
+}
+$payload | ConvertTo-Json -Depth 6 -Compress
+"#;
+
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        ps_script,
+    ])
+    .env("SNAPLITE_OCR_PATH", &temp_path)
+    .creation_flags(CREATE_NO_WINDOW);
+
+    if let Some(lang) = preferred_lang {
+        let trimmed = lang.trim();
+        if !trimmed.is_empty() && trimmed != "auto" {
+            cmd.env("SNAPLITE_OCR_LANG", trimmed);
+        }
+    }
+
+    let output = cmd.output();
+    let _ = fs::remove_file(&temp_path);
+
+    let output = output
+        .map_err(|e| PlatformError::InternalError(format!("spawn powershell ocr failed: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("NO_WINDOWS_OCR_LANGUAGE_PACK") {
+            return Err(PlatformError::InternalError(
+                "未检测到 Windows 系统离线 OCR 语言包，请在系统设置「时间和语言 -> 语言」中安装中文或英文语言包后重试。".into(),
+            ));
+        }
+        return Err(PlatformError::InternalError(format!(
+            "Windows 本地 OCR 调用失败: {}",
+            stderr.trim().chars().take(240).collect::<String>()
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json_text = stdout.trim();
+    if json_text.is_empty() {
+        return Ok(LocalOcrResult {
+            language: "auto".into(),
+            image_width: 0,
+            image_height: 0,
+            lines: Vec::new(),
+        });
+    }
+
+    serde_json::from_str::<LocalOcrResult>(json_text)
+        .map_err(|e| PlatformError::InternalError(format!("parse local ocr json failed: {e}")))
+}
+

@@ -148,6 +148,19 @@ pub const REG_SZ: DWORD = 1;
 pub const ERROR_SUCCESS: LONG = 0;
 pub const ERROR_FILE_NOT_FOUND: LONG = 2;
 
+pub const THREAD_PRIORITY_HIGHEST: i32 = 2;
+pub const SYNCHRONIZE: DWORD = 0x0010_0000;
+pub const TOKEN_QUERY: DWORD = 0x0008;
+pub const TOKEN_INFORMATION_CLASS_ELEVATION: u32 = 20;
+pub const SW_SHOWNORMAL: i32 = 1;
+pub const MOUSEEVENTF_WHEEL: DWORD = 0x0800;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TOKEN_ELEVATION {
+    pub TokenIsElevated: DWORD,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct POINT {
@@ -421,6 +434,8 @@ extern "system" {
     pub fn DefWindowProcW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub fn ReleaseCapture() -> BOOL;
     pub fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    pub fn SetCursorPos(X: i32, Y: i32) -> BOOL;
+    pub fn mouse_event(dwFlags: DWORD, dx: DWORD, dy: DWORD, dwData: DWORD, dwExtraInfo: usize);
     pub fn GetKeyState(nVirtKey: i32) -> i16;
     pub fn GetAsyncKeyState(vKey: i32) -> i16;
     pub fn SetWindowsHookExW(
@@ -509,8 +524,14 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
+    pub fn GetCurrentProcess() -> HANDLE;
     pub fn GetCurrentProcessId() -> DWORD;
+    pub fn GetCurrentThread() -> HANDLE;
     pub fn GetCurrentThreadId() -> DWORD;
+    pub fn SetThreadPriority(hThread: HANDLE, nPriority: i32) -> BOOL;
+    pub fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
+    pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
+    pub fn CloseHandle(hObject: HANDLE) -> BOOL;
     pub fn GlobalAlloc(uFlags: UINT, dwBytes: usize) -> HGLOBAL;
     pub fn GlobalLock(hMem: HGLOBAL) -> *mut c_void;
     pub fn GlobalUnlock(hMem: HGLOBAL) -> BOOL;
@@ -556,6 +577,30 @@ extern "system" {
     ) -> LONG;
     pub fn RegDeleteValueW(hKey: HKEY, lpValueName: *const u16) -> LONG;
     pub fn RegCloseKey(hKey: HKEY) -> LONG;
+    pub fn OpenProcessToken(
+        ProcessHandle: HANDLE,
+        DesiredAccess: DWORD,
+        TokenHandle: *mut HANDLE,
+    ) -> BOOL;
+    pub fn GetTokenInformation(
+        TokenHandle: HANDLE,
+        TokenInformationClass: u32,
+        TokenInformation: *mut c_void,
+        TokenInformationLength: DWORD,
+        ReturnLength: *mut DWORD,
+    ) -> BOOL;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    pub fn ShellExecuteW(
+        hwnd: HWND,
+        lpOperation: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShowCmd: i32,
+    ) -> HINSTANCE;
 }
 
 #[inline]

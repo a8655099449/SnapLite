@@ -119,6 +119,38 @@ pub struct RecordingSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrWordBox {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrLineBox {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub words: Vec<OcrWordBox>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalOcrResult {
+    pub language: String,
+    pub image_width: u32,
+    pub image_height: u32,
+    #[serde(default)]
+    pub lines: Vec<OcrLineBox>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PlatformError {
     PlatformNotSupported(&'static str),
     PermissionDenied(&'static str),
@@ -245,6 +277,30 @@ pub trait PlatformCaptureBackend: Send + Sync {
         _open_path: Option<String>,
         _accent_kind: &str,
     ) {
+    }
+
+    /// 当前进程是否已具备管理员权限（Windows 高完整性级别，可穿透管理员权限游戏的热键与置顶拦截）
+    fn is_elevated(&self) -> bool {
+        false
+    }
+
+    /// 请求以管理员权限重新启动当前应用（Windows UAC runas）；若用户取消授权则返回错误且保留当前进程
+    fn relaunch_as_admin(&self) -> PlatformResult<()> {
+        Err(PlatformError::PlatformNotSupported("elevation"))
+    }
+
+    /// 在指定屏幕物理像素坐标派发滚轮事件（用于滚动长截图自动翻页）
+    fn send_scroll_wheel_at(&self, _x: i32, _y: i32, _delta: i32) -> PlatformResult<()> {
+        Err(PlatformError::PlatformNotSupported("scroll_wheel"))
+    }
+
+    /// 调用系统内置离线 OCR 引擎（Windows.Media.Ocr，零联网、免密钥、0 额外安装包体积）
+    fn recognize_local_ocr(
+        &self,
+        _png_bytes: &[u8],
+        _preferred_lang: Option<&str>,
+    ) -> PlatformResult<LocalOcrResult> {
+        Err(PlatformError::PlatformNotSupported("local_ocr"))
     }
 }
 
