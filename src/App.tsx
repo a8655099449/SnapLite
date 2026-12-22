@@ -78,6 +78,12 @@ import {
 } from './utils/geometry';
 import { formatFileNameFromTemplate } from './utils/naming';
 import { shouldAutoTriggerSilentDownload } from './utils/offlineModelManager';
+import {
+  createPixelSnapshotFromRgba,
+  invalidatePixelSnapshot,
+  setCachedPixelSnapshot,
+  type PixelBufferSnapshot,
+} from './utils/pixelBuffer';
 import { matchesShortcut } from './utils/shortcuts';
 import {
   checkForUpdates,
@@ -123,6 +129,8 @@ export default function App() {
     isDesktopRuntime ? [] : getSimulatedDesktopWindows(window.innerWidth, window.innerHeight)
   );
   const [customScreenFrame, setCustomScreenFrame] = useState<HTMLImageElement | null>(null);
+  const [preparedPixelSnapshot, setPreparedPixelSnapshot] =
+    useState<PixelBufferSnapshot | null>(null);
 
   const [pins, setPins] = useState<PinItem[]>([]);
   const [pinsHidden, setPinsHidden] = useState(false);
@@ -151,6 +159,7 @@ export default function App() {
   updatePhaseRef.current = updatePhase;
   const toastTimerRef = useRef<number | null>(null);
   const desktopCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const paintedSnapshotRef = useRef<PixelBufferSnapshot | null>(null);
   const seqCounterRef = useRef<number>(1);
   const overlayLoadEpochRef = useRef<number>(0);
   const overlayActiveRef = useRef<boolean>(false);
@@ -493,7 +502,7 @@ export default function App() {
 
   // 绘制桌面底图画布：
   // - 桌面端 main 设置窗：完全跳过挂载与绘制循环（0 CPU / 低内存常驻托盘）
-  // - 桌面端 capture-overlay 覆盖层：仅在收到屏幕快照帧或尺寸变化时单次绘制，不跑定时器
+  // - 桌面端 capture-overlay 覆盖层：原始 RGBA 帧由 loadPrepared 零解码 putImageData 直刷，尺寸变化时按需重绘，绝不跑定时器
   // - Web / AI Studio 沙箱预览模式：保持 10fps 轻量模拟桌面刷新以支持动态 GIF/MP4 录制演示
   useEffect(() => {
     if (isDesktopMainWindow) return;
@@ -501,6 +510,35 @@ export default function App() {
     const drawFrame = () => {
       const canvas = desktopCanvasRef.current;
       if (!canvas) return;
+
+      // 桌面端零拷贝 RGBA 帧已在 loadPrepared 中经 putImageData 直刷完成：避免重复拷贝或清空画布
+      if (preparedPixelSnapshot) {
+        if (
+          paintedSnapshotRef.current !== preparedPixelSnapshot ||
+          canvas.width !== preparedPixelSnapshot.width ||
+          canvas.height !== preparedPixelSnapshot.height
+        ) {
+          canvas.width = preparedPixelSnapshot.width;
+          canvas.height = preparedPixelSnapshot.height;
+          const rawCtx = canvas.getContext('2d', { willReadFrequently: true });
+          if (rawCtx) {
+            const imgData = new ImageData(
+              new Uint8ClampedArray(
+                preparedPixelSnapshot.data.buffer as ArrayBuffer,
+                preparedPixelSnapshot.data.byteOffset,
+                preparedPixelSnapshot.data.byteLength
+              ),
+              preparedPixelSnapshot.width,
+              preparedPixelSnapshot.height
+            );
+            rawCtx.putImageData(imgData, 0, 0);
+            setCachedPixelSnapshot(canvas, preparedPixelSnapshot);
+            paintedSnapshotRef.current = preparedPixelSnapshot;
+          }
+        }
+        return;
+      }
+
       const dpr = window.devicePixelRatio || 1;
       const vw = window.innerWidth;
       const vh = window.innerHeight;
@@ -545,7 +583,13 @@ export default function App() {
       }
       window.removeEventListener('resize', onResize);
     };
-  }, [isDesktopMainWindow, isDesktopRuntime, isDarkResolved, customScreenFrame]);
+  }, [
+    isDesktopMainWindow,
+    isDesktopRuntime,
+    isDarkResolved,
+    customScreenFrame,
+    preparedPixelSnapshot,
+  ]);
 
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
@@ -589,26 +633,36 @@ export default function App() {
         const prepared = await captureBridge.consumePreparedOverlay();
         if (!prepared) return;
 
-        // 为本次快照分配独立代际，立即作废任何上一次未完成的解码/显形回调
+        // 为本次快照分配独立代际，立即作废任何上一次未完成的绘制/显形回调
         cancelPendingOverlayPresent();
         const myEpoch = overlayLoadEpochRef.current;
         overlayActiveRef.current = true;
         const preparedSeq = prepared.seq;
 
+        // 通过 Tauri v2 原生二进制 IPC 直取 32-bit RGBA ArrayBuffer（零 PNG 解码、零 Base64）
+        const rawBuf = await captureBridge.consumePreparedFrameBytes(preparedSeq);
+        if (!rawBuf || overlayLoadEpochRef.current !== myEpoch || !overlayActiveRef.current) {
+          return;
+        }
+
+        const rgba = new Uint8ClampedArray(rawBuf);
+        const snapshot = createPixelSnapshotFromRgba(rgba, prepared.width, prepared.height);
+        if (!snapshot) return;
+
         // 清理上一次录制遗留的结果卡片状态，确保连续录制/截图不串态
         setRecordingResult(null);
         setRecordingState(null);
 
-        const originX = prepared.frame.originX ?? 0;
-        const originY = prepared.frame.originY ?? 0;
+        const originX = prepared.originX ?? 0;
+        const originY = prepared.originY ?? 0;
         const dpr = window.devicePixelRatio || 1;
         const viewportMatchesFrame =
-          prepared.frame.width > 0 &&
+          prepared.width > 0 &&
           window.innerWidth > 0 &&
-          Math.abs(window.innerWidth * dpr - prepared.frame.width) <= 64;
+          Math.abs(window.innerWidth * dpr - prepared.width) <= 64;
         const effectiveScale = viewportMatchesFrame
-          ? prepared.frame.width / window.innerWidth
-          : prepared.frame.scaleFactor || dpr || 1;
+          ? prepared.width / window.innerWidth
+          : prepared.scaleFactor || dpr || 1;
 
         overlayDisplayMetaRef.current = {
           originX,
@@ -623,70 +677,57 @@ export default function App() {
           effectiveScale
         );
 
-        const img = new Image();
-        const commitPreparedFrame = () => {
-          // 若用户在解码期间已退出截图或切换了新快照，直接丢弃，绝不把透明全屏窗口重新拉起
+        const canvas = desktopCanvasRef.current;
+        if (canvas) {
+          if (canvas.width !== prepared.width || canvas.height !== prepared.height) {
+            canvas.width = prepared.width;
+            canvas.height = prepared.height;
+          }
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (ctx) {
+            const imageData = new ImageData(rgba, prepared.width, prepared.height);
+            ctx.putImageData(imageData, 0, 0);
+            setCachedPixelSnapshot(canvas, snapshot);
+            paintedSnapshotRef.current = snapshot;
+          }
+        }
+
+        const canvasPaintedMs = Date.now();
+        if (import.meta.env.DEV) {
+          const f1Ms = prepared.perfF1PressedMs || canvasPaintedMs;
+          const capMs = prepared.perfCaptureDoneMs || canvasPaintedMs;
+          console.info(
+            `[SnapLite Perf][seq=${preparedSeq}] F1_PRESSED->CAPTURE_DONE=${Math.max(0, capMs - f1Ms)}ms | CAPTURE_DONE->CANVAS_PAINTED=${Math.max(0, canvasPaintedMs - capMs)}ms | TOTAL_TO_PAINT=${Math.max(0, canvasPaintedMs - f1Ms)}ms (${prepared.width}x${prepared.height})`
+          );
+        }
+
+        setCustomScreenFrame(null);
+        setPreparedPixelSnapshot(snapshot);
+        setCapturableWindows(logicalWindows);
+        setCaptureOverlayState({
+          open: true,
+          intent: prepared.intent === 'record' ? 'record' : fallbackIntent,
+        });
+
+        // 使用不受隐藏窗口节流阻塞的极短定时器（4ms）完成 React 首帧提交后立即携带 seq 显形
+        if (overlayPresentTimerRef.current !== null) {
+          window.clearTimeout(overlayPresentTimerRef.current);
+        }
+        overlayPresentTimerRef.current = window.setTimeout(() => {
+          overlayPresentTimerRef.current = null;
           if (overlayLoadEpochRef.current !== myEpoch || !overlayActiveRef.current) {
             return;
           }
-          const canvas = desktopCanvasRef.current;
-          if (canvas) {
-            const curDpr = window.devicePixelRatio || 1;
-            const vw = window.innerWidth;
-            const vh = window.innerHeight;
-            const targetW = Math.max(1, Math.round(vw * curDpr));
-            const targetH = Math.max(1, Math.round(vh * curDpr));
-            if (canvas.width !== targetW || canvas.height !== targetH) {
-              canvas.width = targetW;
-              canvas.height = targetH;
+          void captureBridge.presentPreparedOverlay(preparedSeq).then(() => {
+            if (import.meta.env.DEV) {
+              const shownMs = Date.now();
+              const f1Ms = prepared.perfF1PressedMs || shownMs;
+              console.info(
+                `[SnapLite Perf][seq=${preparedSeq}] CANVAS_PAINTED->WINDOW_SHOWN=${Math.max(0, shownMs - canvasPaintedMs)}ms | F1_PRESSED->WINDOW_SHOWN=${Math.max(0, shownMs - f1Ms)}ms`
+              );
             }
-            const ctx = canvas.getContext('2d', { willReadFrequently: true });
-            if (ctx) {
-              ctx.save();
-              ctx.scale(curDpr, curDpr);
-              ctx.drawImage(img, 0, 0, vw, vh);
-              ctx.restore();
-              // 读取 1x1 像素强制完成首帧光栅化提交，避免显形瞬间闪空/闪旧帧
-              try {
-                ctx.getImageData(0, 0, 1, 1);
-              } catch {
-                // ignore
-              }
-            }
-          }
-          setCustomScreenFrame(img);
-          setCapturableWindows(logicalWindows);
-          setCaptureOverlayState({
-            open: true,
-            intent: prepared.intent === 'record' ? 'record' : fallbackIntent,
           });
-          // 使用不受隐藏窗口节流阻塞的短定时器（16ms）让首帧完成提交，再携带 seq 显形，彻底杜绝双 rAF 挂起竞态
-          if (overlayPresentTimerRef.current !== null) {
-            window.clearTimeout(overlayPresentTimerRef.current);
-          }
-          overlayPresentTimerRef.current = window.setTimeout(() => {
-            overlayPresentTimerRef.current = null;
-            if (overlayLoadEpochRef.current !== myEpoch || !overlayActiveRef.current) {
-              return;
-            }
-            void captureBridge.presentPreparedOverlay(preparedSeq);
-          }, 16);
-        };
-        img.src = prepared.frame.dataUrl;
-        if (typeof img.decode === 'function') {
-          img
-            .decode()
-            .then(commitPreparedFrame)
-            .catch(() => {
-              if (img.complete) {
-                commitPreparedFrame();
-              } else {
-                img.onload = commitPreparedFrame;
-              }
-            });
-        } else {
-          img.onload = commitPreparedFrame;
-        }
+        }, 4);
       } finally {
         loading = false;
       }
@@ -728,12 +769,15 @@ export default function App() {
     };
   }, [isDesktopRuntime, isOverlayWindow, cancelPendingOverlayPresent]);
 
-  // 平滑无抖动退出选区：立即作废任何待显形定时器并隐藏原生窗口，再卸载 React 覆盖层 DOM
+  // 平滑无抖动退出选区：立即作废任何待显形定时器并隐藏原生窗口，再卸载 React 覆盖层 DOM 并释放大帧缓冲
   const closeCaptureOverlayCleanly = useCallback(async () => {
     cancelPendingOverlayPresent();
     if (isOverlayWindow) {
       void captureBridge.setOverlayScrollCaptureMode({ active: false });
       await captureBridge.hideCaptureOverlay();
+      paintedSnapshotRef.current = null;
+      invalidatePixelSnapshot(desktopCanvasRef.current);
+      setPreparedPixelSnapshot(null);
     }
     setScrollCaptureRect(null);
     setCaptureOverlayState({ open: false, intent: 'capture' });
@@ -1458,11 +1502,22 @@ export default function App() {
       return;
     }
     const img = new Image();
-    img.onload = () => {
+    img.src = frame.dataUrl;
+    const applyLoadedFrame = () => {
+      setPreparedPixelSnapshot(null);
+      paintedSnapshotRef.current = null;
+      invalidatePixelSnapshot(desktopCanvasRef.current);
       setCustomScreenFrame(img);
       showToast('已载入真实屏幕捕获帧，现在可拖框截图或录制');
     };
-    img.src = frame.dataUrl;
+    if (typeof img.decode === 'function') {
+      img.decode().then(applyLoadedFrame).catch(() => {
+        if (img.complete) applyLoadedFrame();
+        else img.onload = applyLoadedFrame;
+      });
+    } else {
+      img.onload = applyLoadedFrame;
+    }
   };
 
   const clickThroughPinsCount = pins.filter((p) => p.clickThrough).length;
@@ -1863,11 +1918,12 @@ export default function App() {
       {captureOverlayState.open && (
         <CaptureOverlay
           sourceCanvas={desktopCanvasRef.current}
+          initialPixelSnapshot={preparedPixelSnapshot}
           rawScreenImage={customScreenFrame}
           capturableWindows={capturableWindows}
           settings={settings}
           initialIntent={captureOverlayState.intent}
-          isCustomScreenFrame={Boolean(customScreenFrame)}
+          isCustomScreenFrame={Boolean(customScreenFrame || preparedPixelSnapshot)}
           onCancel={() => {
             void closeCaptureOverlayCleanly();
           }}

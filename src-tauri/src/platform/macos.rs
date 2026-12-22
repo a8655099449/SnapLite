@@ -1,7 +1,7 @@
 use super::{
     CaptureFrame, CaptureRect, PermissionState, PermissionStatusValue, PinCreated,
     PinImagePayload, PinPatch, PlatformCaptureBackend, PlatformError, PlatformResult,
-    RecordingStarted, RecordingSummary, StartRecordingOptions, WindowRectInfo,
+    RawCaptureFrame, RecordingStarted, RecordingSummary, StartRecordingOptions, WindowRectInfo,
 };
 
 /// macOS 预留平台后端桩：
@@ -41,6 +41,12 @@ impl PlatformCaptureBackend for MacOsCaptureBackend {
     fn capture_screen(&self, _rect: Option<CaptureRect>) -> PlatformResult<CaptureFrame> {
         Err(PlatformError::PlatformNotSupported(
             "macOS capture stub: wire ScreenCaptureKit SCScreenshotManager",
+        ))
+    }
+
+    fn capture_screen_raw(&self, _rect: Option<CaptureRect>) -> PlatformResult<RawCaptureFrame> {
+        Err(PlatformError::PlatformNotSupported(
+            "macOS raw capture stub: wire ScreenCaptureKit SCScreenshotManager",
         ))
     }
 

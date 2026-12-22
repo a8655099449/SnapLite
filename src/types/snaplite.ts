@@ -15,6 +15,20 @@ export interface CaptureFrame {
   capturedAt: number;
 }
 
+export interface PreparedOverlayMeta {
+  seq: number;
+  intent: string;
+  width: number;
+  height: number;
+  scaleFactor: number;
+  originX?: number;
+  originY?: number;
+  capturedAt: number;
+  windows: WindowRectInfo[];
+  perfF1PressedMs?: number;
+  perfCaptureDoneMs?: number;
+}
+
 export interface WindowRectInfo {
   id: string;
   title: string;

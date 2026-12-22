@@ -4,6 +4,7 @@ import type {
   MediaExt,
   PermissionState,
   PermissionStatusValue,
+  PreparedOverlayMeta,
   RecordingFormat,
   ShortcutConfig,
   ShortcutRegistrationStatus,
@@ -759,20 +760,32 @@ export const captureBridge = {
     return true;
   },
 
-  async consumePreparedOverlay(): Promise<{
-    frame: CaptureFrame;
-    windows: WindowRectInfo[];
-    intent: string;
-    seq?: number;
-  } | null> {
+  async consumePreparedOverlay(): Promise<PreparedOverlayMeta | null> {
     const invoke = getTauriInvoke();
     if (!invoke) return null;
-    return invoke<{
-      frame: CaptureFrame;
-      windows: WindowRectInfo[];
-      intent: string;
-      seq?: number;
-    } | null>('consume_prepared_overlay');
+    return invoke<PreparedOverlayMeta | null>('consume_prepared_overlay');
+  },
+
+  /**
+   * 通过 Tauri v2 原生二进制 IPC (tauri::ipc::Response) 零编码直取 32-bit RGBA 像素 ArrayBuffer
+   */
+  async consumePreparedFrameBytes(seq: number): Promise<ArrayBuffer | null> {
+    const invoke = getTauriInvoke();
+    if (!invoke) return null;
+    const raw = await invoke<ArrayBuffer | Uint8Array | number[]>(
+      'consume_prepared_frame_bytes',
+      { seq }
+    );
+    if (raw instanceof ArrayBuffer) {
+      return raw;
+    }
+    if (ArrayBuffer.isView(raw)) {
+      return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+    }
+    if (Array.isArray(raw)) {
+      return new Uint8Array(raw).buffer;
+    }
+    return null;
   },
 
   async presentPreparedOverlay(seq?: number): Promise<void> {

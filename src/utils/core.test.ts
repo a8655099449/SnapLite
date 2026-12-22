@@ -31,7 +31,10 @@ import {
   findSnapTargetsAtPoint,
 } from './contentRegionDetector';
 import { getAnnotationToolCursor } from './cursors';
-import { samplePixelFromSnapshot } from './pixelBuffer';
+import {
+  createPixelSnapshotFromRgba,
+  samplePixelFromSnapshot,
+} from './pixelBuffer';
 import {
   detectStaticTopBottomBands,
   findVerticalScrollShift,
@@ -1711,5 +1714,91 @@ test('VisionCompanionPanel docking and Snow Shot Win32 scroll/translation contra
   assert.ok(companionTsx.includes('ocr-result-panel') && companionTsx.includes('translation-control-strip'));
   assert.ok(overlayTsx.includes('ocr-image-line-box') && overlayTsx.includes('VisionCompanionPanel'));
 });
+
+test('Phase 1 P0: createPixelSnapshotFromRgba zero-copy wraps raw RGBA bytes and validates dimensions', () => {
+  const buf = new ArrayBuffer(2 * 2 * 4);
+  const view = new Uint8ClampedArray(buf);
+  // Pixel (0,0) = #123456, Pixel (1,0) = #abcdef, Pixel (0,1) = #ff0088, Pixel (1,1) = #00ff44
+  view.set([0x12, 0x34, 0x56, 255, 0xab, 0xcd, 0xef, 255, 0xff, 0x00, 0x88, 255, 0x00, 0xff, 0x44, 255]);
+
+  const snap = createPixelSnapshotFromRgba(buf, 2, 2);
+  assert.ok(snap !== null);
+  assert.equal(snap.width, 2);
+  assert.equal(snap.height, 2);
+  assert.equal(snap.data.buffer, buf, '应直接零拷贝包装底层 ArrayBuffer');
+
+  assert.deepEqual(samplePixelFromSnapshot(snap, 0, 0), { r: 0x12, g: 0x34, b: 0x56 });
+  assert.deepEqual(samplePixelFromSnapshot(snap, 1, 0), { r: 0xab, g: 0xcd, b: 0xef });
+  assert.deepEqual(samplePixelFromSnapshot(snap, 0, 1), { r: 0xff, g: 0x00, b: 0x88 });
+  assert.deepEqual(samplePixelFromSnapshot(snap, 1, 1), { r: 0x00, g: 0xff, b: 0x44 });
+
+  // 字节数不匹配或尺寸非法时必须安全返回 null
+  assert.equal(createPixelSnapshotFromRgba(buf, 3, 2), null);
+  assert.equal(createPixelSnapshotFromRgba(buf, 0, 2), null);
+  assert.equal(createPixelSnapshotFromRgba(buf, 2, -1), null);
+});
+
+test('Phase 1 P0: F1 binary RGBA IPC, reusable GDI buffer, Ref-driven cursor tracker & idle main window contracts', () => {
+  const root = process.cwd();
+  const winRs = fs.readFileSync(path.join(root, 'src-tauri/src/platform/windows.rs'), 'utf8');
+  const libRs = fs.readFileSync(path.join(root, 'src-tauri/src/lib.rs'), 'utf8');
+  const modRs = fs.readFileSync(path.join(root, 'src-tauri/src/platform/mod.rs'), 'utf8');
+  const bridgeTs = fs.readFileSync(path.join(root, 'src/utils/captureBridge.ts'), 'utf8');
+  const appTsx = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  const overlayTsx = fs.readFileSync(path.join(root, 'src/components/CaptureOverlay.tsx'), 'utf8');
+  const trackerTsx = fs.readFileSync(path.join(root, 'src/components/OverlayCursorTracker.tsx'), 'utf8');
+  const magnifierTsx = fs.readFileSync(path.join(root, 'src/components/PixelMagnifier.tsx'), 'utf8');
+  const settingsTsx = fs.readFileSync(path.join(root, 'src/components/SettingsModal.tsx'), 'utf8');
+
+  // Task 1.1: Rust reusable GDI buffer + raw RGBA capture + binary IPC + parallel window enum
+  assert.ok(modRs.includes('pub struct RawCaptureFrame') && modRs.includes('fn capture_screen_raw'));
+  assert.ok(
+    winRs.includes('screen_capture_buf: Mutex<Option<GdiCaptureBuffer>>') &&
+      winRs.includes('unsafe impl Send for GdiCaptureBuffer') &&
+      winRs.includes('fn capture_screen_raw') &&
+      winRs.includes('fn copy_bgra_to_rgba')
+  );
+  assert.ok(
+    libRs.includes('struct PreparedOverlayMeta') &&
+      libRs.includes('struct PreparedRawFrame') &&
+      libRs.includes('fn consume_prepared_frame_bytes') &&
+      libRs.includes('tauri::ipc::Response::new(frame.rgba)') &&
+      libRs.includes('thread::scope') &&
+      libRs.includes('capture_screen_raw(None)')
+  );
+  // Debug-only segmented timing logs in Rust & Frontend
+  assert.ok(
+    libRs.includes('#[cfg(debug_assertions)]') &&
+      libRs.includes('F1_PRESSED -> CAPTURE_DONE') &&
+      libRs.includes('F1_PRESSED -> WINDOW_SHOWN')
+  );
+  assert.ok(
+    bridgeTs.includes('consume_prepared_frame_bytes') &&
+      appTsx.includes('consumePreparedFrameBytes') &&
+      appTsx.includes('putImageData') &&
+      appTsx.includes('initialPixelSnapshot={preparedPixelSnapshot}') &&
+      appTsx.includes('CANVAS_PAINTED')
+  );
+
+  // Task 1.2: CaptureOverlay zero full-screen getImageData on mount + deferred contentRegionIndex + Ref-driven cursor tracker
+  assert.ok(!overlayTsx.includes('getOrCreatePixelSnapshot('), 'CaptureOverlay 首帧禁止调用整屏 getImageData');
+  assert.ok(!overlayTsx.includes('setCursor('), 'CaptureOverlay 不得在 mousemove 热路径调用顶层 setCursor');
+  assert.ok(
+    overlayTsx.includes('OverlayCursorTracker') &&
+      overlayTsx.includes('requestIdleCallback') &&
+      overlayTsx.includes('buildContentRegionIndexFromCanvasDownsampled')
+  );
+  assert.ok(
+    trackerTsx.includes('schedulePointer') &&
+      trackerTsx.includes('translate3d(') &&
+      magnifierTsx.includes('useImperativeHandle') &&
+      magnifierTsx.includes('translate3d(')
+  );
+
+  // Task 1.3: Hidden main settings window energy-saving guard
+  assert.ok(appTsx.includes('if (isDesktopMainWindow) return;'));
+  assert.ok(settingsTsx.includes("document.visibilityState === 'hidden'"));
+});
+
 
 

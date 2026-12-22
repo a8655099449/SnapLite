@@ -56,14 +56,33 @@ pub struct ShortcutRegistrationStatus {
     pub errors: HashMap<String, String>,
 }
 
+/// 轻量全屏覆盖层元数据（不含像素 dataUrl，仅数 KB JSON，经 IPC 瞬时下发）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PreparedOverlayPayload {
-    pub frame: CaptureFrame,
-    pub windows: Vec<WindowRectInfo>,
-    pub intent: String,
-    #[serde(default)]
+pub struct PreparedOverlayMeta {
     pub seq: u64,
+    pub intent: String,
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f64,
+    #[serde(default)]
+    pub origin_x: i32,
+    #[serde(default)]
+    pub origin_y: i32,
+    pub captured_at: u64,
+    pub windows: Vec<WindowRectInfo>,
+    #[serde(default)]
+    pub perf_f1_pressed_ms: u64,
+    #[serde(default)]
+    pub perf_capture_done_ms: u64,
+}
+
+/// 原始 32-bit RGBA 全屏像素帧（通过 `tauri::ipc::Response` 原生二进制直传前端，零 PNG/Base64 开销）
+pub struct PreparedRawFrame {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 pub struct AppNativeState {
@@ -77,11 +96,13 @@ pub struct AppNativeState {
     pub overlay_session_active: AtomicBool,
     pub ignore_shortcuts_until_ms: AtomicU64,
     pub overlay_present_seq: AtomicU64,
+    pub perf_f1_pressed_ms: AtomicU64,
     pub last_shortcut_dispatch: Mutex<(Option<NativeShortcutAction>, u64)>,
     pub active_shortcuts: Mutex<RegisteredShortcuts>,
     pub applied_shortcut_cfg: Mutex<Option<ShortcutConfig>>,
     pub shortcut_status: Mutex<ShortcutRegistrationStatus>,
-    pub prepared_overlay: Mutex<Option<PreparedOverlayPayload>>,
+    pub prepared_overlay_meta: Mutex<Option<PreparedOverlayMeta>>,
+    pub prepared_frame_rgba: Mutex<Option<PreparedRawFrame>>,
     pub last_overlay_full_bounds: Mutex<Option<CaptureRect>>,
     pub active_recording_border_rect: Mutex<Option<CaptureRect>>,
     pub autostart_menu_item: Mutex<Option<CheckMenuItem<Wry>>>,
@@ -493,8 +514,11 @@ fn invalidate_overlay_session(state: &AppNativeState) -> u64 {
         .overlay_session_active
         .store(false, Ordering::Release);
     let seq = state.overlay_present_seq.fetch_add(1, Ordering::AcqRel) + 1;
-    if let Ok(mut guard) = state.prepared_overlay.lock() {
+    if let Ok(mut guard) = state.prepared_overlay_meta.lock() {
         *guard = None;
+    }
+    if let Ok(mut frame_guard) = state.prepared_frame_rgba.lock() {
+        *frame_guard = None;
     }
     seq
 }
@@ -573,6 +597,19 @@ fn present_overlay_on_main_thread(app: &AppHandle, expected_seq: Option<u64>) {
             }
             let _ = overlay.show();
             let _ = overlay.set_focus();
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            let f1_ms = ui_state.perf_f1_pressed_ms.load(Ordering::Acquire);
+            if f1_ms > 0 {
+                let shown_ms = now_epoch_ms();
+                eprintln!(
+                    "[SnapLite Perf][seq={:?}] F1_PRESSED -> WINDOW_SHOWN: {}ms",
+                    expected_seq,
+                    shown_ms.saturating_sub(f1_ms)
+                );
+            }
         }
     }
 }
@@ -653,10 +690,17 @@ pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
         return;
     }
 
+    let f1_pressed_ms = now_epoch_ms();
     let seq = state.overlay_present_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    state
+        .perf_f1_pressed_ms
+        .store(f1_pressed_ms, Ordering::Release);
     state.overlay_session_active.store(true, Ordering::Release);
-    if let Ok(mut guard) = state.prepared_overlay.lock() {
+    if let Ok(mut guard) = state.prepared_overlay_meta.lock() {
         *guard = None;
+    }
+    if let Ok(mut frame_guard) = state.prepared_frame_rgba.lock() {
+        *frame_guard = None;
     }
 
     let was_visible = app
@@ -685,11 +729,15 @@ pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
                 thread::sleep(Duration::from_millis(25));
             }
 
-            let frame_res = worker_state.backend.capture_screen(None);
-            let windows = worker_state
-                .backend
-                .list_capturable_windows()
-                .unwrap_or_default();
+            // 并行执行零编码 GDI 抓屏与 DWM 可视窗口枚举，跳过整屏 PNG 编码与 Base64，将准备阶段压缩至 < 15ms
+            let backend = worker_state.backend.as_ref();
+            let (raw_res, windows) = thread::scope(|scope| {
+                let win_handle =
+                    scope.spawn(|| backend.list_capturable_windows().unwrap_or_default());
+                let raw_res = backend.capture_screen_raw(None);
+                let windows = win_handle.join().unwrap_or_default();
+                (raw_res, windows)
+            });
 
             if !worker_state.overlay_session_active.load(Ordering::Acquire)
                 || worker_state.overlay_present_seq.load(Ordering::Acquire) != seq
@@ -698,23 +746,47 @@ pub fn trigger_warm_capture_overlay(app: &AppHandle, intent: &str) {
                 return;
             }
 
-            let target_bounds = match frame_res {
-                Ok(frame) => {
+            let target_bounds = match raw_res {
+                Ok(raw) => {
+                    let capture_done_ms = now_epoch_ms();
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "[SnapLite Perf][seq={seq}] F1_PRESSED -> CAPTURE_DONE: {}ms ({}x{}, {} windows)",
+                        capture_done_ms.saturating_sub(f1_pressed_ms),
+                        raw.width,
+                        raw.height,
+                        windows.len()
+                    );
                     let rect = CaptureRect {
-                        x: frame.origin_x,
-                        y: frame.origin_y,
-                        width: frame.width,
-                        height: frame.height,
+                        x: raw.origin_x,
+                        y: raw.origin_y,
+                        width: raw.width,
+                        height: raw.height,
                     };
                     if let Ok(mut bounds_guard) = worker_state.last_overlay_full_bounds.lock() {
                         *bounds_guard = Some(rect);
                     };
-                    if let Ok(mut guard) = worker_state.prepared_overlay.lock() {
-                        *guard = Some(PreparedOverlayPayload {
-                            frame,
-                            windows,
-                            intent: intent_owned.clone(),
+                    if let Ok(mut frame_guard) = worker_state.prepared_frame_rgba.lock() {
+                        *frame_guard = Some(PreparedRawFrame {
                             seq,
+                            width: raw.width,
+                            height: raw.height,
+                            rgba: raw.rgba,
+                        });
+                    };
+                    if let Ok(mut meta_guard) = worker_state.prepared_overlay_meta.lock() {
+                        *meta_guard = Some(PreparedOverlayMeta {
+                            seq,
+                            intent: intent_owned.clone(),
+                            width: raw.width,
+                            height: raw.height,
+                            scale_factor: raw.scale_factor,
+                            origin_x: raw.origin_x,
+                            origin_y: raw.origin_y,
+                            captured_at: raw.captured_at,
+                            windows,
+                            perf_f1_pressed_ms: f1_pressed_ms,
+                            perf_capture_done_ms: capture_done_ms,
                         });
                     };
                     Some(rect)
@@ -1211,12 +1283,41 @@ fn trigger_capture_overlay(app: AppHandle, intent: Option<String>) -> Result<(),
 #[tauri::command]
 fn consume_prepared_overlay(
     state: State<'_, AppNativeState>,
-) -> Result<Option<PreparedOverlayPayload>, String> {
+) -> Result<Option<PreparedOverlayMeta>, String> {
     let mut guard = state
-        .prepared_overlay
+        .prepared_overlay_meta
         .lock()
         .map_err(|e| e.to_string())?;
     Ok(guard.take())
+}
+
+/// Tauri v2 原生二进制 IPC 直传原始 32-bit RGBA 像素缓冲（前端直接收到零解码 ArrayBuffer）
+#[tauri::command]
+fn consume_prepared_frame_bytes(
+    seq: u64,
+    state: State<'_, AppNativeState>,
+) -> Result<tauri::ipc::Response, String> {
+    let mut guard = state
+        .prepared_frame_rgba
+        .lock()
+        .map_err(|e| e.to_string())?;
+    if guard.as_ref().map(|f| f.seq) != Some(seq) {
+        return Err(format!("Prepared raw frame for seq={seq} not available"));
+    }
+    let frame = guard
+        .take()
+        .ok_or_else(|| format!("Prepared raw frame for seq={seq} already consumed"))?;
+    let expected_len = (frame.width as usize)
+        .saturating_mul(frame.height as usize)
+        .saturating_mul(4);
+    if frame.rgba.len() != expected_len {
+        return Err(format!(
+            "Prepared raw frame byte length mismatch: got {}, expected {}",
+            frame.rgba.len(),
+            expected_len
+        ));
+    }
+    Ok(tauri::ipc::Response::new(frame.rgba))
 }
 
 #[tauri::command]
@@ -1957,6 +2058,7 @@ pub fn run() {
         overlay_session_active: AtomicBool::new(false),
         ignore_shortcuts_until_ms: AtomicU64::new(0),
         overlay_present_seq: AtomicU64::new(0),
+        perf_f1_pressed_ms: AtomicU64::new(0),
         last_shortcut_dispatch: Mutex::new((None, 0)),
         active_shortcuts: Mutex::new(RegisteredShortcuts::default()),
         applied_shortcut_cfg: Mutex::new(None),
@@ -1964,7 +2066,8 @@ pub fn run() {
             ok: true,
             errors: HashMap::new(),
         }),
-        prepared_overlay: Mutex::new(None),
+        prepared_overlay_meta: Mutex::new(None),
+        prepared_frame_rgba: Mutex::new(None),
         last_overlay_full_bounds: Mutex::new(None),
         active_recording_border_rect: Mutex::new(None),
         autostart_menu_item: Mutex::new(None),
@@ -2110,6 +2213,7 @@ pub fn run() {
             set_close_to_tray,
             trigger_capture_overlay,
             consume_prepared_overlay,
+            consume_prepared_frame_bytes,
             present_prepared_overlay,
             hide_capture_overlay,
             hide_main_window,

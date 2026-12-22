@@ -235,32 +235,42 @@ export function composeAnnotatedSelection(
   }
 ): string {
   const dpr = window.devicePixelRatio || 1;
+  const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 0;
+  const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 0;
+  const srcScaleX = vw > 0 && sourceCanvas.width > 0 ? sourceCanvas.width / vw : dpr;
+  const srcScaleY = vh > 0 && sourceCanvas.height > 0 ? sourceCanvas.height / vh : dpr;
+
   const out = document.createElement('canvas');
-  out.width = Math.max(1, Math.round(selection.width * dpr));
-  out.height = Math.max(1, Math.round(selection.height * dpr));
+  out.width = Math.max(1, Math.round(selection.width * srcScaleX));
+  out.height = Math.max(1, Math.round(selection.height * srcScaleY));
   const ctx = out.getContext('2d');
   if (!ctx) return '';
 
   ctx.drawImage(
     sourceCanvas,
-    Math.round(selection.x * dpr),
-    Math.round(selection.y * dpr),
-    Math.round(selection.width * dpr),
-    Math.round(selection.height * dpr),
+    Math.round(selection.x * srcScaleX),
+    Math.round(selection.y * srcScaleY),
+    Math.round(selection.width * srcScaleX),
+    Math.round(selection.height * srcScaleY),
     0,
     0,
     out.width,
     out.height
   );
 
-  const snap = options?.pixelSnapshot ?? getOrCreatePixelSnapshot(sourceCanvas);
+  const needsSnapshot =
+    annotations.some((it) => it.tool === 'mosaic') ||
+    Boolean(options?.translationBlocks && options.translationBlocks.length > 0);
+  const snap = needsSnapshot
+    ? (options?.pixelSnapshot ?? getOrCreatePixelSnapshot(sourceCanvas))
+    : (options?.pixelSnapshot ?? null);
 
   ctx.save();
-  ctx.scale(dpr, dpr);
+  ctx.scale(srcScaleX, srcScaleY);
   if (options?.translationBlocks && options.translationBlocks.length > 0) {
-    renderTranslatedBlocksToContext(ctx, options.translationBlocks, selection, snap, dpr);
+    renderTranslatedBlocksToContext(ctx, options.translationBlocks, selection, snap, srcScaleX);
   }
-  renderAnnotationsToContext(ctx, annotations, sourceCanvas, selection, dpr, snap);
+  renderAnnotationsToContext(ctx, annotations, sourceCanvas, selection, srcScaleX, snap);
   ctx.restore();
 
   const mime =

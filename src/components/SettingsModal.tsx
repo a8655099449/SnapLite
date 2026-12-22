@@ -184,12 +184,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   useEffect(() => {
     let active = true;
-    void captureBridge
-      .getOfflineTranslationPackStatus()
-      .then((s) => {
-        if (active) setPackStatus(s);
-      })
-      .catch(() => {});
+    const refreshPackStatus = () => {
+      if (standalone && isDesktop && document.visibilityState === 'hidden') return;
+      void captureBridge
+        .getOfflineTranslationPackStatus()
+        .then((s) => {
+          if (active) setPackStatus(s);
+        })
+        .catch(() => {});
+    };
+
+    refreshPackStatus();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        refreshPackStatus();
+      }
+    };
+    if (standalone && isDesktop) {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
 
     let unlisten: (() => void) | undefined;
     void listenTauriEvent<OfflineModelPackStatus>(
@@ -198,14 +211,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         if (active && payload) setPackStatus(payload);
       }
     ).then((fn) => {
-      unlisten = fn;
+      if (!active) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
 
     return () => {
       active = false;
+      if (standalone && isDesktop) {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
       unlisten?.();
     };
-  }, []);
+  }, [standalone, isDesktop]);
 
   const handleStartPackDownload = async () => {
     const trimmed = mirrorDraft.trim();
@@ -245,33 +265,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   useEffect(() => {
-    void captureBridge.checkPermissions().then(setPermissions);
-    void captureBridge.getShortcutRegistrationStatus().then(setShortcutStatus);
-    void captureBridge.isRunningAsAdmin().then(setIsAdmin).catch(() => {});
-
-    // 桌面端真实同步系统注册表中的开机自启动勾选态，并监听托盘菜单切换事件
-    if (isTauriDesktopRuntime()) {
+    let active = true;
+    const syncDesktopStatus = () => {
+      if (standalone && isDesktop && document.visibilityState === 'hidden') return;
+      void captureBridge.checkPermissions().then((p) => {
+        if (active) setPermissions(p);
+      });
+      void captureBridge.getShortcutRegistrationStatus().then((s) => {
+        if (active) setShortcutStatus(s);
+      });
       void captureBridge
-        .getLaunchAtLogin()
-        .then((enabled) => {
-          if (enabled !== settings.launchAtLogin) {
-            onUpdateSettings({ launchAtLogin: enabled });
-          }
+        .isRunningAsAdmin()
+        .then((adm) => {
+          if (active) setIsAdmin(adm);
         })
         .catch(() => {});
+
+      // 桌面端真实同步系统注册表中的开机自启动勾选态
+      if (isTauriDesktopRuntime()) {
+        void captureBridge
+          .getLaunchAtLogin()
+          .then((enabled) => {
+            if (active && enabled !== settings.launchAtLogin) {
+              onUpdateSettings({ launchAtLogin: enabled });
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    syncDesktopStatus();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncDesktopStatus();
+      }
+    };
+    if (standalone && isDesktop) {
+      document.addEventListener('visibilitychange', onVisibility);
     }
 
     let unlistenAutostart: (() => void) | null = null;
     void listenTauriEvent<boolean>('snaplite://autostart-changed', (enabled) => {
-      onUpdateSettings({ launchAtLogin: enabled });
+      if (active) onUpdateSettings({ launchAtLogin: enabled });
     }).then((fn) => {
-      unlistenAutostart = fn;
+      if (!active) {
+        fn();
+      } else {
+        unlistenAutostart = fn;
+      }
     });
 
     return () => {
+      active = false;
+      if (standalone && isDesktop) {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
       unlistenAutostart?.();
     };
-  }, []);
+  }, [standalone, isDesktop]);
 
   const applyAndRegisterShortcuts = async (nextShortcuts: ShortcutConfig) => {
     onUpdateSettings({ shortcuts: nextShortcuts });

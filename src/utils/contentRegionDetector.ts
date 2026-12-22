@@ -100,6 +100,51 @@ export function buildContentRegionIndex(
   };
 }
 
+/**
+ * 在尚未持有整屏内存 RGBA 快照（如 Web 预览模式）时，仅在 4× 降采样离屏小画布上读取像素构建索引，
+ * 严禁对整屏 sourceCanvas 调用 ctx.getImageData(0, 0, w, h)
+ */
+export function buildContentRegionIndexFromCanvasDownsampled(
+  sourceCanvas: HTMLCanvasElement | null,
+  logicalW: number,
+  logicalH: number,
+  windows: WindowRectInfo[]
+): ContentRegionIndex | null {
+  if (
+    !sourceCanvas ||
+    sourceCanvas.width < 16 ||
+    sourceCanvas.height < 16 ||
+    logicalW <= 0 ||
+    logicalH <= 0 ||
+    typeof document === 'undefined'
+  ) {
+    return null;
+  }
+
+  const step = Math.max(4, Math.ceil(logicalW / 360));
+  const dw = Math.max(24, Math.floor(logicalW / step));
+  const dh = Math.max(24, Math.floor(logicalH / step));
+
+  const small = document.createElement('canvas');
+  small.width = dw;
+  small.height = dh;
+  const ctx = small.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+
+  try {
+    ctx.drawImage(sourceCanvas, 0, 0, dw, dh);
+    const img = ctx.getImageData(0, 0, dw, dh);
+    return buildContentRegionIndex(
+      { width: img.width, height: img.height, data: img.data },
+      logicalW,
+      logicalH,
+      windows
+    );
+  } catch {
+    return null;
+  }
+}
+
 function colorDist(rgb: Uint8Array, idxA: number, idxB: number): number {
   const a = idxA * 3;
   const b = idxB * 3;

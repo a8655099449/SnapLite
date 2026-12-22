@@ -39,8 +39,8 @@ use super::win32_ffi::*;
 use super::{
     CaptureFrame, CaptureRect, LocalOcrResult, NativeShortcutAction, NativeShortcutBindings,
     PermissionState, PermissionStatusValue, PinCreated, PinImagePayload, PinPatch,
-    PlatformCaptureBackend, PlatformError, PlatformResult, RecordingMode, RecordingStarted,
-    RecordingSummary, StartRecordingOptions, WindowRectInfo,
+    PlatformCaptureBackend, PlatformError, PlatformResult, RawCaptureFrame, RecordingMode,
+    RecordingStarted, RecordingSummary, StartRecordingOptions, WindowRectInfo,
 };
 
 // ============================================================================
@@ -59,6 +59,18 @@ fn bgra_to_rgba_in_place(buf: &mut [u8]) {
         px.swap(0, 2);
         px[3] = 255;
     }
+}
+
+/// 单遍扫描将 GDI Top-Down 32-bit BGRA 转为连续 RGBA（省去先 memcpy 再二次原地遍历的整屏带宽开销）
+fn copy_bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; bgra.len()];
+    for (src, dst) in bgra.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        dst[0] = src[2]; // R
+        dst[1] = src[1]; // G
+        dst[2] = src[0]; // B
+        dst[3] = 255; // A
+    }
+    out
 }
 
 fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
@@ -271,6 +283,7 @@ fn load_image_bytes_from_payload(payload: &PinImagePayload) -> PlatformResult<Ve
 // 2. Win32 屏幕区域像素捕获（支持多显示器虚拟桌面与可选光标合成）
 // ============================================================================
 
+#[allow(dead_code)]
 fn capture_region_bgra(rect: CaptureRect, include_cursor: bool) -> PlatformResult<Vec<u8>> {
     if rect.width == 0 || rect.height == 0 {
         return Err(PlatformError::InvalidArgument(
@@ -1323,6 +1336,9 @@ struct GdiCaptureBuffer {
     height: u32,
 }
 
+// GdiCaptureBuffer 仅在 Mutex 互斥保护下跨线程复用 HBITMAP/HDC，绝不并发共享原始指针
+unsafe impl Send for GdiCaptureBuffer {}
+
 impl GdiCaptureBuffer {
     fn new(width: u32, height: u32) -> PlatformResult<Self> {
         if width == 0 || height == 0 {
@@ -1399,6 +1415,54 @@ impl GdiCaptureBuffer {
                 rect.y,
                 SRCCOPY,
             );
+            if blt_ok == 0 {
+                return None;
+            }
+            if include_cursor {
+                let mut ci = CURSORINFO {
+                    cbSize: std::mem::size_of::<CURSORINFO>() as DWORD,
+                    flags: 0,
+                    hCursor: 0,
+                    ptScreenPos: POINT::default(),
+                };
+                if GetCursorInfo(&mut ci) != 0 && (ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != 0
+                {
+                    let cx = ci.ptScreenPos.x - rect.x;
+                    let cy = ci.ptScreenPos.y - rect.y;
+                    let _ = DrawIconEx(self.mem_dc, cx, cy, ci.hCursor, 0, 0, 0, 0, DI_NORMAL);
+                }
+            }
+            let byte_len = (self.width as usize) * (self.height as usize) * 4;
+            Some(std::slice::from_raw_parts(
+                self.bits_ptr as *const u8,
+                byte_len,
+            ))
+        }
+    }
+
+    /// 供 F1 截图复用 HBITMAP/HDC 的单帧抓取：每次现取并立即释放 GetDC(0)（兼容休眠唤醒/显示器热插拔），
+    /// 同时附带 CAPTUREBLT 捕获分层窗口内容，避免每次 F1 重新向 GDI 申请几十 MB DIB 内存
+    fn capture_layered(&mut self, rect: CaptureRect, include_cursor: bool) -> Option<&[u8]> {
+        if rect.width != self.width || rect.height != self.height {
+            return None;
+        }
+        unsafe {
+            let fresh_dc = GetDC(0);
+            if fresh_dc == 0 {
+                return None;
+            }
+            let blt_ok = BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                rect.width as i32,
+                rect.height as i32,
+                fresh_dc,
+                rect.x,
+                rect.y,
+                SRCCOPY | CAPTUREBLT,
+            );
+            ReleaseDC(0, fresh_dc);
             if blt_ok == 0 {
                 return None;
             }
@@ -2359,6 +2423,8 @@ pub struct WindowsCaptureBackend {
     id_seq: AtomicU64,
     pins: Mutex<HashMap<String, ManagedPinEntry>>,
     recordings: Mutex<HashMap<String, ActiveRecordingSession>>,
+    /// 可复用的全屏/区域 GDI DIB 抓取缓冲：尺寸匹配时零分配直接 BitBlt，省去每次 F1 申请几十 MB DIB
+    screen_capture_buf: Mutex<Option<GdiCaptureBuffer>>,
 }
 
 impl WindowsCaptureBackend {
@@ -2367,12 +2433,66 @@ impl WindowsCaptureBackend {
             id_seq: AtomicU64::new(1),
             pins: Mutex::new(HashMap::new()),
             recordings: Mutex::new(HashMap::new()),
+            screen_capture_buf: Mutex::new(None),
         }
     }
 
     fn next_id(&self, prefix: &str) -> String {
         let seq = self.id_seq.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}_{seq}")
+    }
+
+    fn resolve_target_rect(rect: Option<CaptureRect>) -> CaptureRect {
+        unsafe {
+            rect.unwrap_or_else(|| {
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32;
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32;
+                CaptureRect {
+                    x: vx,
+                    y: vy,
+                    width: vw,
+                    height: vh,
+                }
+            })
+        }
+    }
+
+    fn capture_rect_rgba_reusing_buffer(&self, target: CaptureRect) -> PlatformResult<Vec<u8>> {
+        if target.width == 0 || target.height == 0 {
+            return Err(PlatformError::InvalidArgument(
+                "Capture width and height must be > 0".into(),
+            ));
+        }
+
+        let mut guard = self
+            .screen_capture_buf
+            .lock()
+            .map_err(|e| PlatformError::InternalError(e.to_string()))?;
+
+        let needs_alloc = match guard.as_ref() {
+            Some(buf) => buf.width != target.width || buf.height != target.height,
+            None => true,
+        };
+        if needs_alloc {
+            *guard = Some(GdiCaptureBuffer::new(target.width, target.height)?);
+        }
+
+        if let Some(buf) = guard.as_mut() {
+            if let Some(bgra) = buf.capture_layered(target, false) {
+                return Ok(copy_bgra_to_rgba(bgra));
+            }
+        }
+
+        // 若因桌面切换/DPI 变更导致旧 DIB 失效，重建缓冲重试一次
+        let mut fresh = GdiCaptureBuffer::new(target.width, target.height)?;
+        let rgba = fresh
+            .capture_layered(target, false)
+            .map(copy_bgra_to_rgba)
+            .ok_or_else(|| PlatformError::InternalError("BitBlt failed".into()))?;
+        *guard = Some(fresh);
+        Ok(rgba)
     }
 }
 
@@ -2394,40 +2514,38 @@ impl PlatformCaptureBackend for WindowsCaptureBackend {
         Ok(true)
     }
 
-    fn capture_screen(&self, rect: Option<CaptureRect>) -> PlatformResult<CaptureFrame> {
-        let target = unsafe {
-            rect.unwrap_or_else(|| {
-                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32;
-                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32;
-                CaptureRect {
-                    x: vx,
-                    y: vy,
-                    width: vw,
-                    height: vh,
-                }
-            })
-        };
-
-        let mut buf = capture_region_bgra(target, false)?;
-        bgra_to_rgba_in_place(&mut buf);
-        let png_bytes = encode_rgba_to_png_bytes(target.width, target.height, &buf)?;
-        let data_url = format!(
-            "data:image/png;base64,{}",
-            BASE64_STANDARD.encode(&png_bytes)
-        );
-
+    fn capture_screen_raw(&self, rect: Option<CaptureRect>) -> PlatformResult<RawCaptureFrame> {
+        let target = Self::resolve_target_rect(rect);
+        let rgba = self.capture_rect_rgba_reusing_buffer(target)?;
         let scale_factor = query_system_scale_factor();
 
-        Ok(CaptureFrame {
-            data_url,
+        Ok(RawCaptureFrame {
+            rgba,
             width: target.width,
             height: target.height,
             scale_factor,
             origin_x: target.x,
             origin_y: target.y,
             captured_at: now_epoch_ms(),
+        })
+    }
+
+    fn capture_screen(&self, rect: Option<CaptureRect>) -> PlatformResult<CaptureFrame> {
+        let raw = self.capture_screen_raw(rect)?;
+        let png_bytes = encode_rgba_to_png_bytes(raw.width, raw.height, &raw.rgba)?;
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            BASE64_STANDARD.encode(&png_bytes)
+        );
+
+        Ok(CaptureFrame {
+            data_url,
+            width: raw.width,
+            height: raw.height,
+            scale_factor: raw.scale_factor,
+            origin_x: raw.origin_x,
+            origin_y: raw.origin_y,
+            captured_at: raw.captured_at,
         })
     }
 

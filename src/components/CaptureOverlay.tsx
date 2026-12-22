@@ -38,10 +38,12 @@ import {
   getTextAnnotationFontSize,
   renderAnnotationsToContext,
 } from '../utils/annotationRenderer';
-import { formatColorValue, rgbToHex, type ColorDisplayMode, type RGBColor } from '../utils/color';
+import { formatColorValue, rgbToHex } from '../utils/color';
 import {
   buildContentRegionIndex,
+  buildContentRegionIndexFromCanvasDownsampled,
   findSnapTargetsAtPoint,
+  type ContentRegionIndex,
 } from '../utils/contentRegionDetector';
 import { getAnnotationToolCursor } from '../utils/cursors';
 import {
@@ -53,10 +55,7 @@ import {
   type ResizeHandle,
 } from '../utils/geometry';
 import type { SupportedLocalLang } from '../utils/localTranslator';
-import {
-  getOrCreatePixelSnapshot,
-  samplePixelFromSnapshot,
-} from '../utils/pixelBuffer';
+import type { PixelBufferSnapshot } from '../utils/pixelBuffer';
 import {
   renderTranslatedBlocksToContext,
   type TranslationBlock,
@@ -66,7 +65,10 @@ import {
   requestImageTranslate,
   type OcrResult,
 } from '../utils/visionClient';
-import { PixelMagnifier } from './PixelMagnifier';
+import {
+  OverlayCursorTracker,
+  type OverlayCursorTrackerHandle,
+} from './OverlayCursorTracker';
 import {
   VisionCompanionPanel,
   type VisionCompanionTab,
@@ -74,6 +76,7 @@ import {
 
 interface CaptureOverlayProps {
   sourceCanvas: HTMLCanvasElement | null;
+  initialPixelSnapshot?: PixelBufferSnapshot | null;
   rawScreenImage?: HTMLImageElement | null;
   capturableWindows: WindowRectInfo[];
   settings: AppSettings;
@@ -123,6 +126,7 @@ type InteractionState =
 
 export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   sourceCanvas,
+  initialPixelSnapshot = null,
   rawScreenImage = null,
   capturableWindows,
   settings,
@@ -136,18 +140,15 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   onStartScrollCapture,
   onNotify,
 }) => {
+  const renderCountRef = useRef(0);
+  renderCountRef.current += 1;
+
   const [viewport, setViewport] = useState(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
   }));
-  const [cursor, setCursor] = useState(() => ({
-    x: Math.round(window.innerWidth * 0.36),
-    y: Math.round(window.innerHeight * 0.34),
-  }));
   const [selection, setSelection] = useState<CaptureRect | null>(null);
   const [interaction, setInteraction] = useState<InteractionState>({ kind: 'idle' });
-  const [colorMode, setColorMode] = useState<ColorDisplayMode>('HEX');
-  const [pixelColor, setPixelColor] = useState<RGBColor>({ r: 15, g: 23, b: 42 });
 
   // 标注工具与撤销/重做栈
   const [activeTool, setActiveTool] = useState<AnnotationTool>('select');
@@ -164,9 +165,6 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     editingId: string | null;
   } | null>(null);
 
-  // 内容级吸附层级切换（Tab 在卡片 -> 顶层窗口之间平滑切换）
-  const [snapLevelIndex, setSnapLevelIndex] = useState<number>(0);
-
   // 高精度 OCR、图上交互文字框与双语对照伴侣面板状态
   const [ocrLoading, setOcrLoading] = useState<boolean>(false);
   const [ocrResult, setOcrResult] = useState<OcrResult | null>(null);
@@ -182,6 +180,8 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
 
   const annotationCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const textInputRef = useRef<HTMLInputElement | null>(null);
+  const cursorTrackerRef = useRef<OverlayCursorTrackerHandle | null>(null);
+  const contentRegionIndexRef = useRef<ContentRegionIndex | null>(null);
   const cursorRafRef = useRef<number | null>(null);
   const pendingCursorRef = useRef<{ x: number; y: number } | null>(null);
   const visionAbortRef = useRef<AbortController | null>(null);
@@ -190,23 +190,58 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   interactionRef.current = interaction;
   selectionRef.current = selection;
 
-  // 一次性缓存屏幕帧像素快照（消除 hover 取色和马赛克绘制的 GPU getImageData 同步阻塞）
-  const pixelSnapshot = useMemo(
-    () => getOrCreatePixelSnapshot(sourceCanvas),
-    [sourceCanvas]
-  );
+  // 直接复用 Rust 二进制直传的 RGBA 内存缓冲，首帧绝不调用整屏 ctx.getImageData(0, 0, w, h)
+  const pixelSnapshot = initialPixelSnapshot ?? null;
 
-  // 一次性构建降采样内容边界索引（用于丝滑吸附网页/软件内部卡片与面板）
-  const contentRegionIndex = useMemo(
-    () =>
-      buildContentRegionIndex(
-        pixelSnapshot,
-        viewport.width,
-        viewport.height,
-        capturableWindows
-      ),
-    [pixelSnapshot, viewport.width, viewport.height, capturableWindows]
-  );
+  // 异步延迟构建 4× 降采样内容边界索引（移出首帧同步渲染；就绪前先以 capturableWindows 即时窗口吸附）
+  useEffect(() => {
+    let cancelled = false;
+    contentRegionIndexRef.current = null;
+    cursorTrackerRef.current?.setContentRegionIndex(null);
+
+    const computeIndex = () => {
+      if (cancelled) return;
+      const contentRegionIndex = pixelSnapshot
+        ? buildContentRegionIndex(
+            pixelSnapshot,
+            viewport.width,
+            viewport.height,
+            capturableWindows
+          )
+        : buildContentRegionIndexFromCanvasDownsampled(
+            sourceCanvas,
+            viewport.width,
+            viewport.height,
+            capturableWindows
+          );
+      if (cancelled) return;
+      contentRegionIndexRef.current = contentRegionIndex;
+      cursorTrackerRef.current?.setContentRegionIndex(contentRegionIndex);
+    };
+
+    const winWithIdle = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    let idleId: number | null = null;
+    let timerId: number | null = null;
+    if (typeof winWithIdle.requestIdleCallback === 'function') {
+      idleId = winWithIdle.requestIdleCallback(computeIndex, { timeout: 120 });
+    } else {
+      timerId = window.setTimeout(computeIndex, 16);
+    }
+
+    return () => {
+      cancelled = true;
+      if (idleId !== null && typeof winWithIdle.cancelIdleCallback === 'function') {
+        winWithIdle.cancelIdleCallback(idleId);
+      }
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [pixelSnapshot, sourceCanvas, viewport.width, viewport.height, capturableWindows]);
 
   useEffect(() => {
     return () => {
@@ -224,52 +259,12 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // 零阻塞 O(1) 读取缓存像素缓冲中的色值，彻底消除鼠标移动时的 GPU 回读卡顿
-  const sampleColorAt = useCallback(
-    (cx: number, cy: number) => {
-      if (!pixelSnapshot) return;
-      const dpr = window.devicePixelRatio || 1;
-      const next = samplePixelFromSnapshot(pixelSnapshot, cx * dpr, cy * dpr);
-      setPixelColor((prev) =>
-        prev.r === next.r && prev.g === next.g && prev.b === next.b ? prev : next
-      );
-    },
-    [pixelSnapshot]
-  );
-
   const magnifierVisible =
     settings.showMagnifier &&
     (interaction.kind === 'idle' ||
       interaction.kind === 'creating' ||
       interaction.kind === 'resizing') &&
     (!selection || interaction.kind !== 'idle');
-
-  // 仅在放大镜显示时实时读取光标处像素色值
-  useEffect(() => {
-    if (!magnifierVisible) return;
-    sampleColorAt(cursor.x, cursor.y);
-  }, [cursor.x, cursor.y, magnifierVisible, sampleColorAt]);
-
-  // 智能内容级 + 窗口级吸附探测（优先锁定卡片/模块/面板，Tab 可切换层级）
-  const snapTargets = useMemo(() => {
-    if (selection || interaction.kind !== 'idle' || !settings.autoSnapWindow) {
-      return [];
-    }
-    return findSnapTargetsAtPoint(
-      cursor.x,
-      cursor.y,
-      capturableWindows,
-      contentRegionIndex,
-      true
-    );
-  }, [selection, interaction.kind, settings.autoSnapWindow, cursor.x, cursor.y, capturableWindows, contentRegionIndex]);
-
-  const snappedTarget =
-    snapTargets.length > 0
-      ? snapTargets[Math.min(snapLevelIndex, snapTargets.length - 1)]
-      : null;
-
-  const highlightedRect: CaptureRect | null = selection ?? snappedTarget?.rect ?? null;
 
   // 绘制选区内实时原位译文层 + 矢量标注（尺寸未变时跳过 canvas.width 重置）
   useEffect(() => {
@@ -730,23 +725,28 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
         return;
       }
 
-      if (e.key === 'Tab' && !selection && snapTargets.length > 1) {
-        e.preventDefault();
-        setSnapLevelIndex((prev) => (prev + 1) % snapTargets.length);
+      if (e.key === 'Tab' && !selection) {
+        if (cursorTrackerRef.current?.cycleSnapLevel()) {
+          e.preventDefault();
+        }
         return;
       }
 
       if (e.key === 'Shift' && !e.repeat) {
-        setColorMode((prev) => (prev === 'HEX' ? 'RGB' : 'HEX'));
+        cursorTrackerRef.current?.toggleColorMode();
         return;
       }
 
       if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
+        const info = cursorTrackerRef.current?.getCurrentColorInfo() ?? {
+          color: { r: 15, g: 23, b: 42 },
+          mode: 'HEX' as const,
+        };
         const text =
-          colorMode === 'HEX'
-            ? rgbToHex(pixelColor.r, pixelColor.g, pixelColor.b)
-            : `rgb(${formatColorValue(pixelColor, 'RGB')})`;
+          info.mode === 'HEX'
+            ? rgbToHex(info.color.r, info.color.g, info.color.b)
+            : `rgb(${formatColorValue(info.color, 'RGB')})`;
         void navigator.clipboard?.writeText?.(text).catch(() => {});
         onNotify(`已复制像素色值 ${text}`);
         return;
@@ -799,8 +799,6 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   }, [
     textDraft,
     onCancel,
-    colorMode,
-    pixelColor,
     onNotify,
     handleUndo,
     handleRedo,
@@ -810,7 +808,6 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     deleteSelectedAnnotation,
     selection,
     viewport,
-    snapTargets.length,
   ]);
 
   const handleRootMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -836,9 +833,10 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
     // 已经存在选区且点击在选区外部时：如果尚未画标注，允许直接重新拖框
     const cx = e.clientX;
     const cy = e.clientY;
-    setCursor({ x: cx, y: cy });
+    cursorTrackerRef.current?.syncPointerImmediate(cx, cy);
 
     if (!selection) {
+      const snappedTarget = cursorTrackerRef.current?.getCurrentSnapTarget() ?? null;
       setInteraction({
         kind: 'creating',
         startX: cx,
@@ -863,7 +861,7 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       setVisionError(null);
       setVisionPanelOpen(false);
       const nextTargets = settings.autoSnapWindow
-        ? findSnapTargetsAtPoint(cx, cy, capturableWindows, contentRegionIndex, true)
+        ? findSnapTargetsAtPoint(cx, cy, capturableWindows, contentRegionIndexRef.current, true)
         : [];
       setInteraction({
         kind: 'creating',
@@ -962,7 +960,13 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
   };
 
   const handleRootMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    // 使用 requestAnimationFrame 节流高频鼠标事件（避免高回报率鼠标在 1000Hz 下击穿 React 渲染）
+    // 悬停空闲态（未拖拽）完全交给 Ref 驱动的 OverlayCursorTracker，绝不触发父组件 setState（0 次/秒重渲染）
+    if (interactionRef.current.kind === 'idle') {
+      cursorTrackerRef.current?.schedulePointer(e.clientX, e.clientY);
+      return;
+    }
+
+    // 拖拽创建/调整选区/绘制标注阶段仍按 rAF 节流合并高回报率鼠标事件
     pendingCursorRef.current = { x: e.clientX, y: e.clientY };
     if (cursorRafRef.current !== null) return;
 
@@ -975,17 +979,18 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       const curInteraction = interactionRef.current;
       const curSelection = selectionRef.current;
 
-      setCursor((prev) =>
-        prev.x === Math.round(cx) && prev.y === Math.round(cy)
-          ? prev
-          : { x: Math.round(cx), y: Math.round(cy) }
-      );
-
       if (curInteraction.kind === 'creating') {
         const dist = Math.hypot(cx - curInteraction.startX, cy - curInteraction.startY);
         if (dist >= 4) {
           const raw = normalizeRect(curInteraction.startX, curInteraction.startY, cx, cy);
-          setSelection(clampRectToViewport(raw, viewport, 12));
+          const clamped = clampRectToViewport(raw, viewport, 12);
+          setSelection(clamped);
+          cursorTrackerRef.current?.syncPointerImmediate(cx, cy, {
+            width: clamped.width,
+            height: clamped.height,
+          });
+        } else {
+          cursorTrackerRef.current?.syncPointerImmediate(cx, cy, null);
         }
         return;
       }
@@ -1051,16 +1056,19 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           setTranslationBlocks(null);
           setHoveredOcrLineIndex(null);
         }
-        setSelection(
-          resizeRectByHandle(
-            curInteraction.initialRect,
-            curInteraction.handle,
-            dx,
-            dy,
-            viewport,
-            16
-          )
+        const nextRect = resizeRectByHandle(
+          curInteraction.initialRect,
+          curInteraction.handle,
+          dx,
+          dy,
+          viewport,
+          16
         );
+        setSelection(nextRect);
+        cursorTrackerRef.current?.syncPointerImmediate(cx, cy, {
+          width: nextRect.width,
+          height: nextRect.height,
+        });
         return;
       }
 
@@ -1094,8 +1102,9 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       const dist = Math.hypot(e.clientX - interaction.startX, e.clientY - interaction.startY);
       if (dist < 4) {
         // 单击自动选中按下瞬间已锁定的内容卡片或吸附窗口
+        const fallbackSnap = cursorTrackerRef.current?.getCurrentSnapTarget()?.rect ?? null;
         const chosenRect = settings.autoSnapWindow
-          ? interaction.snapTarget ?? snappedTarget?.rect ?? null
+          ? interaction.snapTarget ?? fallbackSnap
           : null;
         if (chosenRect) {
           setSelection(clampRectToViewport(chosenRect, viewport, 24));
@@ -1190,48 +1199,62 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
       role="dialog"
       aria-label="截图选区与标注覆盖层"
       data-testid="capture-overlay"
+      data-render-count={import.meta.env.DEV ? renderCountRef.current : undefined}
       onContextMenu={(e) => e.preventDefault()}
       onMouseDown={handleRootMouseDown}
       onMouseMove={handleRootMouseMove}
       onMouseUp={handleRootMouseUp}
       className="fixed inset-0 z-40 select-none cursor-crosshair overflow-hidden"
     >
-      {/* 四周暗化遮罩（零全屏重绘开销，保持选区内部 100% 原始像素清晰度） */}
-      {highlightedRect ? (
+      {/* 已确认选区时的四周暗化遮罩（未确认选区时由下方 Ref 驱动的 OverlayCursorTracker 独立控制，0 重渲染） */}
+      {selection && (
         <>
           <div
             className="pointer-events-none fixed left-0 top-0 bg-slate-950/52"
-            style={{ width: viewport.width, height: Math.max(0, highlightedRect.y) }}
+            style={{ width: viewport.width, height: Math.max(0, selection.y) }}
           />
           <div
             className="pointer-events-none fixed left-0 bg-slate-950/52"
             style={{
-              top: highlightedRect.y + highlightedRect.height,
+              top: selection.y + selection.height,
               width: viewport.width,
-              height: Math.max(0, viewport.height - (highlightedRect.y + highlightedRect.height)),
+              height: Math.max(0, viewport.height - (selection.y + selection.height)),
             }}
           />
           <div
             className="pointer-events-none fixed left-0 bg-slate-950/52"
             style={{
-              top: highlightedRect.y,
-              width: Math.max(0, highlightedRect.x),
-              height: highlightedRect.height,
+              top: selection.y,
+              width: Math.max(0, selection.x),
+              height: selection.height,
             }}
           />
           <div
             className="pointer-events-none fixed bg-slate-950/52"
             style={{
-              left: highlightedRect.x + highlightedRect.width,
-              top: highlightedRect.y,
-              width: Math.max(0, viewport.width - (highlightedRect.x + highlightedRect.width)),
-              height: highlightedRect.height,
+              left: selection.x + selection.width,
+              top: selection.y,
+              width: Math.max(0, viewport.width - (selection.x + selection.width)),
+              height: selection.height,
             }}
           />
         </>
-      ) : (
-        <div className="pointer-events-none fixed inset-0 bg-slate-950/42" />
       )}
+
+      {/* 独立拆离的高频光标追踪层（未确认选区暗化遮罩 + 窗口/卡片吸附高亮框 + 11×11 像素放大镜，全 Ref 驱动） */}
+      <OverlayCursorTracker
+        ref={cursorTrackerRef}
+        hoverMaskActive={!selection}
+        showMagnifier={showMagnifier}
+        autoSnapWindow={settings.autoSnapWindow}
+        viewport={viewport}
+        sourceCanvas={sourceCanvas}
+        pixelSnapshot={pixelSnapshot}
+        capturableWindows={capturableWindows}
+        initialSelectionSize={
+          selection ? { width: selection.width, height: selection.height } : null
+        }
+      />
 
       {/* 顶部轻量操作提示胶囊（未确认选区时展示） */}
       {!selection && (
@@ -1239,40 +1262,6 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           {initialIntent === 'record'
             ? '拖拽框选或单击智能区域以设定 MP4 / GIF 录制范围 · 右键或 Esc 取消'
             : '悬停自动识别卡片与窗口 · Tab 切换嵌套层级 · 单击锁定 · Esc 退出'}
-        </div>
-      )}
-
-      {/* 悬停内容卡片 / 窗口丝滑自动吸附高亮边框 */}
-      {!selection && snappedTarget && (
-        <div
-          data-testid="window-snap-highlight"
-          data-snap-kind={snappedTarget.kind}
-          style={{
-            left: snappedTarget.rect.x,
-            top: snappedTarget.rect.y,
-            width: snappedTarget.rect.width,
-            height: snappedTarget.rect.height,
-          }}
-          className="pointer-events-none fixed border-2 border-sky-400 ring-1 ring-slate-950/70 transition-[left,top,width,height] duration-75 ease-out shadow-[0_0_0_1px_rgba(56,189,248,0.45),0_8px_24px_rgba(2,132,199,0.22)]"
-        >
-          <div
-            className={`absolute flex max-w-[min(92vw,540px)] items-center gap-1.5 rounded bg-slate-900/94 px-2 py-0.5 text-[11px] font-medium text-sky-300 shadow-md ${
-              snappedTarget.rect.y < 28 ? 'left-1.5 top-1.5' : '-top-6 left-0'
-            }`}
-          >
-            <span className="truncate">{snappedTarget.title}</span>
-            <span aria-hidden="true" className="shrink-0 text-slate-500">
-              ·
-            </span>
-            <span className="shrink-0 font-mono tabular-nums text-slate-200">
-              {snappedTarget.rect.width} × {snappedTarget.rect.height}
-            </span>
-            {snapTargets.length > 1 && (
-              <span className="shrink-0 rounded bg-sky-500/20 px-1 text-[10px] text-sky-200">
-                Tab 切层级
-              </span>
-            )}
-          </div>
         </div>
       )}
 
@@ -1831,20 +1820,6 @@ export const CaptureOverlay: React.FC<CaptureOverlayProps> = ({
           />
         )}
 
-      {/* 鼠标旁像素级放大镜 */}
-      {showMagnifier && (
-        <PixelMagnifier
-          cursorX={cursor.x}
-          cursorY={cursor.y}
-          viewport={viewport}
-          sourceCanvas={sourceCanvas}
-          pixelColor={pixelColor}
-          colorMode={colorMode}
-          selectionSize={
-            selection ? { width: selection.width, height: selection.height } : null
-          }
-        />
-      )}
     </div>
   );
 };

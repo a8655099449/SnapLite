@@ -29,6 +29,18 @@ pub struct CaptureFrame {
     pub captured_at: u64,
 }
 
+/// 零编码原始 32-bit RGBA 屏幕像素帧（专供 F1 暖覆盖层通过 Tauri 原生二进制 IPC 直传前端，彻底消除整屏 PNG 编码与 Base64）
+#[derive(Debug, Clone)]
+pub struct RawCaptureFrame {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f64,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub captured_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowRectInfo {
@@ -204,6 +216,11 @@ pub trait PlatformCaptureBackend: Send + Sync {
     fn request_permission(&self, kind: &str) -> PlatformResult<bool>;
 
     fn capture_screen(&self, rect: Option<CaptureRect>) -> PlatformResult<CaptureFrame>;
+
+    /// 零编码抓取原始 RGBA 像素帧（复用 GDI DIB 缓冲，跳过 PNG/Base64 编码）
+    fn capture_screen_raw(&self, _rect: Option<CaptureRect>) -> PlatformResult<RawCaptureFrame> {
+        Err(PlatformError::PlatformNotSupported("capture_screen_raw"))
+    }
 
     fn list_capturable_windows(&self) -> PlatformResult<Vec<WindowRectInfo>>;
 
